@@ -1,0 +1,50 @@
+# Binaries
+/monogit
+monogit_test
+*.test
+
+# GoReleaser output
+dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Dependencies
+vendor/
+.env*
+
+# IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS related
+.DS_Store
+Thumbs.db
+
+# Project specific
+scratch/
+
+# IDE configs (personal — not to be committed)
+.clinerules
+.cursorrules
+
+# Test & coverage artifacts
+coverage.out
+coverage.html
+*.prof
+
+# Logs
+*.log
+*.tmp
+
+# Local media exports (keep GIFs for README, skip raw videos)
+*.mp4
+*.mov
+
+# Editor/backup leftovers
+*.bak
+*.orig
