@@ -160,18 +160,31 @@ func TestCommitSelected(t *testing.T) {
 
 func TestToggleFile(t *testing.T) {
 	var lastMethod string
+	var stagedFiles []string
 	mock := &testutil.MockGitProvider{
-		UnstageFileFunc:    func(p, f string) error { lastMethod = "unstage"; return nil },
-		StageByPatternFunc: func(p, pat string) error { lastMethod = "stage"; return nil },
+		UnstageFileFunc: func(p, f string) error { lastMethod = "unstage"; return nil },
+		StageFilesFunc: func(p string, files []string) error {
+			lastMethod = "stage_files"
+			stagedFiles = files
+			return nil
+		},
+		StageByPatternFunc: func(p, pat string) error {
+			t.Errorf("ToggleFile must not call StageByPattern (got %q)", pat)
+			return nil
+		},
 	}
 	uc := NewGitUseCase(mock)
 
-	uc.ToggleFile("/p", domain.FileStatus{Name: "f1", Staged: false})
-	if lastMethod != "stage" {
-		t.Errorf("expected stage, got %s", lastMethod)
+	if err := uc.ToggleFile("/p", domain.FileStatus{Name: "f1", Staged: false}); err != nil {
+		t.Fatalf("ToggleFile stage error: %v", err)
+	}
+	if lastMethod != "stage_files" || len(stagedFiles) != 1 || stagedFiles[0] != "f1" {
+		t.Errorf("expected stage_files [f1], got %s %v", lastMethod, stagedFiles)
 	}
 
-	uc.ToggleFile("/p", domain.FileStatus{Name: "f1", Staged: true})
+	if err := uc.ToggleFile("/p", domain.FileStatus{Name: "f1", Staged: true}); err != nil {
+		t.Fatalf("ToggleFile unstage error: %v", err)
+	}
 	if lastMethod != "unstage" {
 		t.Errorf("expected unstage, got %s", lastMethod)
 	}

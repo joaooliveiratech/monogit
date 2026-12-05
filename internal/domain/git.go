@@ -86,11 +86,14 @@ type StatusReporter interface {
 	IsDirty(repoPath string) (bool, error)
 	GetStatusFiles(repoPath string) ([]FileStatus, error)
 	GetDiff(repoPath string, f FileStatus) (string, error)
+	GetDiffWithOptions(repoPath string, f FileStatus, ignoreWhitespace bool) (string, error)
 }
 
 type LogProvider interface {
 	GetGraphLog(repoPath string, n int) (string, error)
 	GetSimpleLog(repoPath string, n int) (string, error)
+	GetCommitShow(repoPath string, hash string) (string, error)
+	GetLastCommitMessage(repoPath string) (string, error)
 	GetRepositorySnapshot(repoPath string, viewGraph bool, logLines int) (RepositorySnapshot, error)
 	GetQuickSnapshot(repoPath string) (RepositorySnapshot, error)
 }
@@ -109,8 +112,10 @@ type RemoteOperator interface {
 type CommitManager interface {
 	AddAndCommit(repoPath string, message string) (string, error)
 	Commit(repoPath string, message string) (string, error)
+	CommitAmend(repoPath string, message string) (string, error)
 	StageByPattern(repoPath string, pattern string) error
 	StageFiles(repoPath string, files []string) error
+	ApplyPatch(repoPath string, patch string, cached bool, reverse bool) error
 	UnstageAll(repoPath string) error
 	UnstageFile(repoPath string, fileName string) error
 	UndoCommit(repoPath string) error
@@ -210,6 +215,11 @@ type RepositoryOperator interface {
 	Commit(path string, message string) (string, error)
 	CommitAll(path string, message string) (string, error)
 	CommitSelected(path string, files []string, message string) (string, error)
+	CommitAmend(path string, message string) (string, error)
+	GetLastCommitMessage(path string) (string, error)
+	ApplyPatch(path string, patch string, cached bool, reverse bool) error
+	GetCommitShow(path string, hash string) (string, error)
+	GetDiffWithOptions(path string, file FileStatus, ignoreWhitespace bool) (string, error)
 	GetBranches(path string) ([]BranchInfo, error)
 	Stash(path string, message string) (string, error)
 	StashPop(path string) (string, error)

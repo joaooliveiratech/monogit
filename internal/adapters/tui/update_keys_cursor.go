@@ -12,9 +12,16 @@ import (
 func (m *Model) handleCursorMove(delta int) (tea.Model, tea.Cmd) {
 	if m.activePanel == DiffPanel {
 		if delta < 0 {
-			m.diffViewport.ScrollUp(1)
+			m.diffViewport.ScrollUp(-delta)
 		} else {
-			m.diffViewport.ScrollDown(1)
+			m.diffViewport.ScrollDown(delta)
+		}
+		return m, nil
+	}
+
+	if m.activePanel == RebasePanel {
+		if len(m.rebaseItems) > 0 {
+			m.rebaseCursor = clamp(m.rebaseCursor+delta, 0, len(m.rebaseItems)-1)
 		}
 		return m, nil
 	}
@@ -50,14 +57,11 @@ func (m *Model) handleCursorMove(delta int) (tea.Model, tea.Cmd) {
 		}
 
 		newRepo := &filtered[newFilteredIdx]
-		for i := range m.repos {
-			if m.repos[i].Path == newRepo.Path {
-				m.cursor = i
-				break
-			}
+		if idx := m.findRepoIndexByPath(newRepo.Path); idx >= 0 {
+			m.cursor = idx
 		}
 
-		m.updateSelection(RepoPanel, m.cursor)
+		m.updateSelection(RepoPanel, newFilteredIdx)
 		m.refreshViewports()
 		r := m.selectedRepo()
 		if r != nil {
@@ -75,11 +79,8 @@ func (m *Model) handleCursorMove(delta int) (tea.Model, tea.Cmd) {
 					if _, ok := m.detailCache[adjRepo.Path]; ok {
 						continue
 					}
-					for i := range m.repos {
-						if m.repos[i].Path == adjRepo.Path {
-							cmds = append(cmds, m.refreshCachedRepoDetailCmd(i, adjRepo.Path))
-							break
-						}
+					if idx := m.findRepoIndexByPath(adjRepo.Path); idx >= 0 {
+						cmds = append(cmds, m.refreshCachedRepoDetailCmd(idx, adjRepo.Path))
 					}
 				}
 			}
@@ -144,16 +145,22 @@ func (m *Model) handleCursorMove(delta int) (tea.Model, tea.Cmd) {
 	}
 
 	if m.activePanel == CommandLogPanel {
+		if len(m.commandLogs) == 0 {
+			return m, nil
+		}
 		maxIdx := len(m.commandLogs) - 1
 		newCursor := clamp(m.commandLogCursor+delta, 0, maxIdx)
 		if newCursor != m.commandLogCursor {
 			m.commandLogCursor = newCursor
 			m.updateSelection(CommandLogPanel, m.commandLogCursor)
-		}
-		if delta < 0 {
-			m.logViewport.ScrollUp(1)
+			m.refreshLogViewport()
+			m.syncCommandLogScroll()
 		} else {
-			m.logViewport.ScrollDown(1)
+			if delta < 0 {
+				m.logViewport.ScrollUp(-delta)
+			} else {
+				m.logViewport.ScrollDown(delta)
+			}
 		}
 		return m, nil
 	}
@@ -165,11 +172,23 @@ func (m *Model) handleCursorMove(delta int) (tea.Model, tea.Cmd) {
 	}
 
 	if delta < 0 {
-		m.viewport.ScrollUp(1)
+		m.viewport.ScrollUp(-delta)
 	} else {
-		m.viewport.ScrollDown(1)
+		m.viewport.ScrollDown(delta)
 	}
 	return m, nil
+}
+
+func (m *Model) syncCommandLogScroll() {
+	if m.logViewport.Height() <= 0 || m.commandLogCursor < 0 || m.commandLogCursor >= len(m.commandLogLineOffs) {
+		return
+	}
+	targetLine := m.commandLogLineOffs[m.commandLogCursor]
+	if targetLine < m.logViewport.YOffset() {
+		m.logViewport.SetYOffset(targetLine)
+	} else if targetLine >= m.logViewport.YOffset()+m.logViewport.Height() {
+		m.logViewport.SetYOffset(targetLine - m.logViewport.Height() + 1)
+	}
 }
 
 func (m *Model) handlePageDown(count int) (tea.Model, tea.Cmd) {
@@ -189,10 +208,26 @@ func (m *Model) handlePageUp(count int) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleJumpTop() (tea.Model, tea.Cmd) {
+	if m.activePanel == DiffPanel {
+		m.diffViewport.GotoTop()
+		return m, nil
+	}
+	if m.activePanel == LogPanel && m.detailView == DetailLog {
+		m.viewport.GotoTop()
+		return m, nil
+	}
 	return m.handleCursorMove(-100000)
 }
 
 func (m *Model) handleJumpBottom() (tea.Model, tea.Cmd) {
+	if m.activePanel == DiffPanel {
+		m.diffViewport.GotoBottom()
+		return m, nil
+	}
+	if m.activePanel == LogPanel && m.detailView == DetailLog {
+		m.viewport.GotoBottom()
+		return m, nil
+	}
 	return m.handleCursorMove(100000)
 }
 
@@ -255,10 +290,12 @@ func (m *Model) handleEnterKey() (tea.Model, tea.Cmd) {
 
 	if m.showFiles() {
 		if m.commitStep == StepSelectFiles {
-			if len(m.selectedFiles()) == 0 {
+			selected := m.selectedFiles()
+			if len(selected) == 0 {
 				m.statusMsg = "No files selected"
 				return m, nil
 			}
+			m.pendingCommitFiles = selected
 			m.commitStep = StepMessage
 			m.setDetailView(DetailLog)
 			return m, func() tea.Msg { return nextStepMsg{} }
@@ -282,8 +319,9 @@ func (m *Model) handleEnterKey() (tea.Model, tea.Cmd) {
 						wtPath = p
 					}
 					return worktreePathResolvedMsg{
-						branch: branchName,
-						path:   wtPath,
+						repoPath: repoPath,
+						branch:   branchName,
+						path:     wtPath,
 					}
 				}
 			}
@@ -358,6 +396,16 @@ func getNextTheme(current string) string {
 		if strings.EqualFold(t.Name, current) {
 			nextIdx := (i + 1) % len(ui.Themes)
 			return ui.Themes[nextIdx].Name
+		}
+	}
+	return ui.Themes[0].Name
+}
+
+func getPrevTheme(current string) string {
+	for i, t := range ui.Themes {
+		if strings.EqualFold(t.Name, current) {
+			prevIdx := (i - 1 + len(ui.Themes)) % len(ui.Themes)
+			return ui.Themes[prevIdx].Name
 		}
 	}
 	return ui.Themes[0].Name

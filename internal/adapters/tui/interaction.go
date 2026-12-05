@@ -28,12 +28,32 @@ func (m *Model) toggleSelection() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) filteredCursorIndex() (int, bool) {
+	filtered := m.filteredRepos()
+	if len(filtered) == 0 {
+		return 0, false
+	}
+	r := m.selectedRepo()
+	if r == nil {
+		return 0, false
+	}
+	for i, fr := range filtered {
+		if fr.Path == r.Path {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
 func (m *Model) selectionSource() (Panel, int, bool) {
 	switch {
 	case m.activePanel == RepoPanel:
-		return RepoPanel, m.cursor, len(m.repos) > 0
+		idx, ok := m.filteredCursorIndex()
+		return RepoPanel, idx, ok
 	case m.activePanel == CommandLogPanel:
 		return CommandLogPanel, m.commandLogCursor, len(m.commandLogs) > 0
+	case m.activePanel == ConflictPanel && len(m.conflictFiles) > 0:
+		return ConflictPanel, m.conflictCursor, true
 	case m.activePanel == LogPanel && m.showFiles() && len(m.files) > 0:
 		return LogPanel, m.fileCursor, true
 	case m.activePanel == LogPanel && m.showBranches() && len(m.branches) > 0:
@@ -51,30 +71,17 @@ func (m *Model) copyCurrentSelection() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if err := clipboard.WriteAll(text); err != nil {
-		m.statusMsg = "Clipboard unavailable: " + err.Error()
-		return m, nil
+	m.clearSelection()
+	return m, func() tea.Msg {
+		return clipboardCopiedMsg{err: clipboard.WriteAll(text)}
 	}
-
-	m.statusMsg = "Copied to clipboard"
-	return m, nil
 }
 
 func (m *Model) pasteClipboard() (tea.Model, tea.Cmd) {
-	text, err := clipboard.ReadAll()
-	if err != nil {
-		m.statusMsg = "Clipboard unavailable: " + err.Error()
-		return m, nil
+	return m, func() tea.Msg {
+		text, err := clipboard.ReadAll()
+		return clipboardPastedMsg{text: text, err: err}
 	}
-	if text == "" {
-		m.statusMsg = "Clipboard is empty"
-		return m, nil
-	}
-
-	m.commitInput.SetValue(m.commitInput.Value() + text)
-	m.commitInput.CursorEnd()
-	m.statusMsg = "Pasted from clipboard"
-	return m, nil
 }
 
 func (m *Model) selectedText() string {
@@ -96,14 +103,22 @@ func (m *Model) selectedText() string {
 			return m.repoDetailPlainText()
 		case CommandLogPanel:
 			return m.commandLogSelectionText(start, end)
+		case ConflictPanel:
+			return selectionText(m.conflictFiles, start, end, func(c domain.ConflictFile) string { return c.Name })
 		}
 	}
 
 	switch {
 	case m.activePanel == RepoPanel:
-		return m.repoSelectionText(m.cursor, m.cursor)
+		idx, ok := m.filteredCursorIndex()
+		if !ok {
+			return ""
+		}
+		return m.repoSelectionText(idx, idx)
 	case m.activePanel == CommandLogPanel:
 		return m.commandLogSelectionText(m.commandLogCursor, m.commandLogCursor)
+	case m.activePanel == ConflictPanel:
+		return selectionText(m.conflictFiles, m.conflictCursor, m.conflictCursor, func(c domain.ConflictFile) string { return c.Name })
 	case m.activePanel == LogPanel && m.showFiles():
 		return m.fileSelectionText(m.fileCursor, m.fileCursor)
 	case m.activePanel == LogPanel && m.showBranches():
@@ -146,7 +161,7 @@ func selectionText[T any](items []T, start, end int, render func(T) string) stri
 }
 
 func (m *Model) repoSelectionText(start, end int) string {
-	return selectionText(m.repos, start, end, func(r domain.Repository) string { return m.repoLinePlain(r) })
+	return selectionText(m.filteredRepos(), start, end, func(r domain.Repository) string { return m.repoLinePlain(r) })
 }
 
 func (m *Model) fileSelectionText(start, end int) string {

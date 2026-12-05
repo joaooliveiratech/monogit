@@ -10,11 +10,20 @@ func (m *Model) toggleTagFilter() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.pushOverlay(OverlayTagFilter)
-	m.tagFilterActive = false
-	m.tagFilter = nil
 	m.tagModalCursor = 0
 	m.tagModalSelections = make(map[int]bool)
 	m.refreshAvailableTags()
+	if m.tagFilterActive && len(m.tagFilter) > 0 {
+		active := make(map[string]bool, len(m.tagFilter))
+		for _, t := range m.tagFilter {
+			active[t] = true
+		}
+		for i, t := range m.availableTags {
+			if active[t] {
+				m.tagModalSelections[i] = true
+			}
+		}
+	}
 	return m, nil
 }
 
@@ -51,20 +60,35 @@ func (m *Model) handleTagFilterKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.tagModalSelections = make(map[int]bool)
 		return m, nil
 	case "up", "k":
-		maxIdx := len(m.availableTags) - 1
+		maxIdx := max(len(m.availableTags)-1, 0)
 		m.tagModalCursor = clamp(m.tagModalCursor-1, 0, maxIdx)
 		return m, nil
 	case "down", "j":
-		maxIdx := len(m.availableTags) - 1
+		maxIdx := max(len(m.availableTags)-1, 0)
 		m.tagModalCursor = clamp(m.tagModalCursor+1, 0, maxIdx)
 		return m, nil
-	case " ":
+	case "ctrl+d", "pgdown":
+		maxIdx := max(len(m.availableTags)-1, 0)
+		m.tagModalCursor = clamp(m.tagModalCursor+5, 0, maxIdx)
+		return m, nil
+	case "ctrl+u", "pgup":
+		maxIdx := max(len(m.availableTags)-1, 0)
+		m.tagModalCursor = clamp(m.tagModalCursor-5, 0, maxIdx)
+		return m, nil
+	case "home":
+		m.tagModalCursor = 0
+		return m, nil
+	case "end":
+		m.tagModalCursor = max(len(m.availableTags)-1, 0)
+		return m, nil
+	case "space", " ":
 		if m.tagModalCursor < len(m.availableTags) {
 			idx := m.tagModalCursor
 			m.tagModalSelections[idx] = !m.tagModalSelections[idx]
 		}
 		return m, nil
 	case "enter":
+		prevCursor := m.cursor
 		m.tagFilter = nil
 		for i, selected := range m.tagModalSelections {
 			if selected && i < len(m.availableTags) {
@@ -72,9 +96,13 @@ func (m *Model) handleTagFilterKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.tagFilterActive = len(m.tagFilter) > 0
+		m.invalidateFilterCache()
 		m.closeOverlay(OverlayTagFilter)
 		m.syncCursorToFilter()
 		m.refreshViewports()
+		if m.cursor != prevCursor {
+			return m, m.refreshSelectedRepoDetailCmd()
+		}
 		return m, nil
 	}
 	return m, nil
@@ -108,7 +136,7 @@ func (m *Model) handleTagAssignKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		maxIdx := len(r.Tags)
 		m.tagModalCursor = clamp(m.tagModalCursor+1, 0, maxIdx)
 		return m, nil
-	case " ", "enter":
+	case "space", " ", "enter":
 		if m.tagModalCursor < len(r.Tags) {
 			m.statusMsg = "Use d to remove the selected tag"
 			return m, nil
@@ -168,6 +196,7 @@ func (m *Model) addTagToRepo(repoPath, tag string) tea.Cmd {
 		}
 	}
 
+	m.invalidateFilterCache()
 	m.refreshAvailableTags()
 	m.refreshViewports()
 	return saveConfigCmd(m.cfg)
@@ -204,6 +233,8 @@ func (m *Model) removeTagFromRepo(repoPath, tag string) tea.Cmd {
 		}
 	}
 
+	m.tagModalCursor = clamp(m.tagModalCursor, 0, len(currentTags))
+	m.invalidateFilterCache()
 	m.refreshAvailableTags()
 	m.refreshViewports()
 	return saveConfigCmd(m.cfg)
@@ -231,7 +262,8 @@ func (m *Model) handleFilterModalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "down", "j":
 		m.filterModalCursor = clamp(m.filterModalCursor+1, 0, len(categories)-1)
 		return m, nil
-	case "enter", " ":
+	case "enter", "space", " ":
+		prevCursor := m.cursor
 		if m.filterModalCursor >= 0 && m.filterModalCursor < len(categories) {
 			m.statusFilter = categories[m.filterModalCursor]
 			m.invalidateFilterCache()
@@ -239,6 +271,9 @@ func (m *Model) handleFilterModalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.closeOverlay(OverlayStatusFilter)
 		m.refreshViewports()
+		if m.cursor != prevCursor {
+			return m, m.refreshSelectedRepoDetailCmd()
+		}
 		return m, nil
 	}
 	return m, nil

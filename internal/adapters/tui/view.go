@@ -1,10 +1,11 @@
 package tui
 
 import (
-	tea "charm.land/bubbletea/v2"
 	"fmt"
+	"image/color"
 	"strings"
 
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
 	"github.com/joaooliveiratech/monogit/internal/pkg/ui"
@@ -17,6 +18,7 @@ func (m *Model) View() tea.View {
 	view := tea.NewView(m.render())
 	view.AltScreen = true
 	view.MouseMode = tea.MouseModeCellMotion
+	view.ReportFocus = true
 	return view
 }
 
@@ -86,14 +88,26 @@ func (m *Model) syncViewports() {
 
 	m.viewport.SetContent(m.renderViewportContent())
 	m.repoViewport.SetContent(m.renderRepoViewportContent())
-	m.fileViewport.SetContent(m.renderFileViewportContent())
-	m.refreshLogViewport()
+	if m.showFiles() {
+		m.fileViewport.SetContent(m.renderFileViewportContent())
+	}
+	if m.activePanel == CommandLogPanel {
+		m.refreshLogViewport()
+		if m.logAutoScrollBottom {
+			m.logViewport.GotoBottom()
+			m.logAutoScrollBottom = false
+		}
+	}
 }
 
 func (m *Model) renderCenteredModal(content string) string {
+	return m.renderCenteredModalWithAccent(content, ui.ColorHighlight)
+}
+
+func (m *Model) renderCenteredModalWithAccent(content string, accent color.Color) string {
 	modalStyle := ui.ActivePanelStyle.
 		BorderStyle(lipgloss.RoundedBorder()).
-		BorderForeground(ui.ColorHighlight).
+		BorderForeground(accent).
 		Width(m.modalWidthForContent(content)).
 		Padding(1, 2)
 	return lipgloss.Place(
@@ -133,7 +147,7 @@ func (m Model) modalWidthForContent(content string) int {
 func (m *Model) renderOverlay(overlay Overlay) string {
 	switch overlay {
 	case OverlayConfirm:
-		return m.renderCenteredModal(m.renderConfirmationModal())
+		return m.renderCenteredModalWithAccent(m.renderConfirmationModal(), m.confirmModalAccent())
 	case OverlayInput:
 		return m.renderCenteredModal(m.renderInputModal())
 	case OverlayHelp:

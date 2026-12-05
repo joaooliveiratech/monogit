@@ -24,7 +24,7 @@ func (l *TerminalLauncher) Launch(path string) error {
 		}
 		args := []string{"new-tab", "--startingDirectory", path, "--", l.Spec.Name}
 		args = append(args, l.Spec.Args...)
-		return exec.Command("wt.exe", args...).Start()
+		return startAndReap(exec.Command("wt.exe", args...))
 	default:
 		return l.launchLinux(path)
 	}
@@ -37,17 +37,20 @@ func (l *TerminalLauncher) launchDarwin(path string) error {
 	case TerminalGhostty:
 		shCmd := fmt.Sprintf("cd %s && %s", shellQuote(path), l.commandLine(""))
 		args := []string{"-n", "-a", "Ghostty", "--args", "-e", "sh", "-c", shCmd}
-		return exec.Command("open", args...).Start()
+		return startAndReap(exec.Command("open", args...))
 	case TerminalITerm:
-		return exec.Command("osascript", "-e", iTermScript, cmdLine).Start()
+		return startAndReap(exec.Command("osascript", "-e", iTermScript, cmdLine))
 	case TerminalWezTerm:
-		return exec.Command("open", "-a", "WezTerm", "--args", "start", "--cwd", path, "--", l.Spec.Name).Start()
+		args := append([]string{"-a", "WezTerm", "--args", "start", "--cwd", path, "--", l.Spec.Name}, l.Spec.Args...)
+		return startAndReap(exec.Command("open", args...))
 	case TerminalKitty:
-		return exec.Command("open", "-a", "kitty", "--args", "-d", path, l.Spec.Name).Start()
+		args := append([]string{"-a", "kitty", "--args", "-d", path, l.Spec.Name}, l.Spec.Args...)
+		return startAndReap(exec.Command("open", args...))
 	case TerminalAlacritty:
-		return exec.Command("open", "-a", "Alacritty", "--args", "--working-directory", path, "-e", l.Spec.Name).Start()
+		args := append([]string{"-a", "Alacritty", "--args", "--working-directory", path, "-e", l.Spec.Name}, l.Spec.Args...)
+		return startAndReap(exec.Command("open", args...))
 	default:
-		return exec.Command("osascript", "-e", terminalScript, cmdLine).Start()
+		return startAndReap(exec.Command("osascript", "-e", terminalScript, cmdLine))
 	}
 }
 
@@ -56,7 +59,7 @@ func (l *TerminalLauncher) launchLinux(path string) error {
 		if _, err := exec.LookPath("ghostty"); err == nil {
 			args := append([]string{"-e", l.Spec.Name}, l.Spec.Args...)
 			args = append(args, path)
-			return exec.Command("ghostty", args...).Start()
+			return startAndReap(exec.Command("ghostty", args...))
 		}
 	}
 
@@ -75,11 +78,11 @@ func (l *TerminalLauncher) launchLinux(path string) error {
 
 	if term == "gnome-terminal" {
 		args := append([]string{"--tab", "--working-directory", path, "--", l.Spec.Name}, l.Spec.Args...)
-		return exec.Command(term, args...).Start()
+		return startAndReap(exec.Command(term, args...))
 	}
 	args := append([]string{"-e", l.Spec.Name}, l.Spec.Args...)
 	args = append(args, path)
-	return exec.Command(term, args...).Start()
+	return startAndReap(exec.Command(term, args...))
 }
 
 func (l *TerminalLauncher) commandLine(path string) string {

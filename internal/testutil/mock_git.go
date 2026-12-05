@@ -18,6 +18,11 @@ type MockGitProvider struct {
 	RevertFunc                  func(string, string) (string, error)
 	GetStatusFilesFunc          func(string) ([]domain.FileStatus, error)
 	GetDiffFunc                 func(string, domain.FileStatus) (string, error)
+	GetDiffWithOptionsFunc      func(string, domain.FileStatus, bool) (string, error)
+	CommitAmendFunc             func(string, string) (string, error)
+	GetLastCommitMessageFunc    func(string) (string, error)
+	ApplyPatchFunc              func(string, string, bool, bool) error
+	GetCommitShowFunc           func(string, string) (string, error)
 	DiscardChangesFunc          func(string, domain.FileStatus) error
 	GetBranchesFunc             func(string) ([]domain.BranchInfo, error)
 	CheckoutBranchFunc          func(string, string) error
@@ -344,6 +349,39 @@ func (m *MockGitProvider) GetRebaseCommits(repoPath string, n int) ([]domain.Reb
 }
 func (m *MockGitProvider) ExecuteInteractiveRebase(repoPath string, items []domain.RebaseItem) (string, error) {
 	return "Successfully rebased", nil
+}
+func (m *MockGitProvider) GetDiffWithOptions(repoPath string, f domain.FileStatus, ignoreWhitespace bool) (string, error) {
+	if m.GetDiffWithOptionsFunc != nil {
+		return m.GetDiffWithOptionsFunc(repoPath, f, ignoreWhitespace)
+	}
+	if m.GetDiffFunc != nil {
+		return m.GetDiffFunc(repoPath, f)
+	}
+	return "", nil
+}
+func (m *MockGitProvider) CommitAmend(repoPath, message string) (string, error) {
+	if m.CommitAmendFunc != nil {
+		return m.CommitAmendFunc(repoPath, message)
+	}
+	return "", nil
+}
+func (m *MockGitProvider) GetLastCommitMessage(repoPath string) (string, error) {
+	if m.GetLastCommitMessageFunc != nil {
+		return m.GetLastCommitMessageFunc(repoPath)
+	}
+	return "", nil
+}
+func (m *MockGitProvider) ApplyPatch(repoPath, patch string, cached, reverse bool) error {
+	if m.ApplyPatchFunc != nil {
+		return m.ApplyPatchFunc(repoPath, patch, cached, reverse)
+	}
+	return nil
+}
+func (m *MockGitProvider) GetCommitShow(repoPath, hash string) (string, error) {
+	if m.GetCommitShowFunc != nil {
+		return m.GetCommitShowFunc(repoPath, hash)
+	}
+	return "", nil
 }
 
 var _ domain.GitProvider = (*MockGitProvider)(nil)

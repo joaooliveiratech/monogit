@@ -15,6 +15,11 @@ func ScanForRepos(rootPath string, repoTags map[string][]string, excludes []stri
 	if err != nil {
 		return nil, fmt.Errorf("resolve path: %w", err)
 	}
+	if info, lerr := os.Lstat(absRoot); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		if resolved, rerr := filepath.EvalSymlinks(absRoot); rerr == nil {
+			absRoot = resolved
+		}
+	}
 
 	excludeSet := make(map[string]struct{}, len(excludes))
 	for _, name := range excludes {
@@ -34,7 +39,7 @@ func ScanForRepos(rootPath string, repoTags map[string][]string, excludes []stri
 			return nil
 		}
 
-		if shouldSkipDir(d.Name(), excludeSet) {
+		if path != absRoot && shouldSkipDir(d.Name(), excludeSet) {
 			return filepath.SkipDir
 		}
 
@@ -50,7 +55,7 @@ func ScanForRepos(rootPath string, repoTags map[string][]string, excludes []stri
 				Path: path,
 			}
 			if tags, ok := repoTags[path]; ok {
-				repo.Tags = tags
+				repo.Tags = slices.Clone(tags)
 			}
 
 			repos = append(repos, repo)

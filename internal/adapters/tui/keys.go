@@ -131,7 +131,7 @@ var keys = keyMap{
 	ResizeRight:      []string{">"},
 	Merge:            []string{"M"},
 	ResolveConflicts: []string{"m"},
-	Diff:             []string{"d"},
+	Diff:             []string{"d", "gd"},
 	CompactDiff:      []string{"C"},
 	BulkCheckout:     []string{"B"},
 	BulkStash:        []string{"Z"},

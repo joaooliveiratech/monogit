@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/joaooliveiratech/monogit/internal/domain"
 )
+
+var startupCacheMu sync.Mutex
 
 const (
 	startupCacheFileName = "startup_cache.json"
@@ -80,6 +83,9 @@ func SaveStartupRepos(rootPath string, repos []domain.Repository) error {
 		return err
 	}
 
+	startupCacheMu.Lock()
+	defer startupCacheMu.Unlock()
+
 	path := GetStartupCachePath()
 	cache := startupCacheFile{}
 
@@ -88,6 +94,13 @@ func SaveStartupRepos(rootPath string, repos []domain.Repository) error {
 	}
 	if cache.Roots == nil {
 		cache.Roots = make(map[string]startupCacheEntry)
+	}
+
+	now := time.Now().UTC()
+	for rootKey, entry := range cache.Roots {
+		if now.Sub(entry.UpdatedAt) > startupCacheTTL {
+			delete(cache.Roots, rootKey)
+		}
 	}
 
 	cachedRepos := make([]startupCacheRepo, 0, len(repos))
@@ -100,7 +113,7 @@ func SaveStartupRepos(rootPath string, repos []domain.Repository) error {
 	}
 
 	cache.Roots[absRoot] = startupCacheEntry{
-		UpdatedAt: time.Now().UTC(),
+		UpdatedAt: now,
 		Repos:     cachedRepos,
 	}
 

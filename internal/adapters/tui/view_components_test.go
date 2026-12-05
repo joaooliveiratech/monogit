@@ -224,7 +224,7 @@ func TestSelectedRowsUseAnIndicatorInsteadOfBackgroundFill(t *testing.T) {
 		t.Fatalf("selected rows must not use a background fill, got %v", background)
 	}
 
-	row := renderActiveRow("repo main", 40)
+	row := renderActiveRow("repo main")
 	if width := lipgloss.Width(row); width != lipgloss.Width("repo main") {
 		t.Fatalf("selected row should not pad a full-width block, got width %d", width)
 	}
@@ -492,7 +492,7 @@ func TestBranchesListScopeFormatting(t *testing.T) {
 	}
 	m.branchCursor = 1
 
-	out := m.renderBranchesList(60)
+	out := m.renderBranchesList(60, 20)
 	if !strings.Contains(out, "local · remote") {
 		t.Fatalf("expected local · remote scope alignment in branch list, got %q", out)
 	}
@@ -537,7 +537,7 @@ func TestBranchesListUnifiedFlatRendering(t *testing.T) {
 	}
 	m.branchCursor = 2
 
-	out := m.renderBranchesList(80)
+	out := m.renderBranchesList(80, 20)
 	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
 	if len(lines) != 4 {
 		t.Fatalf("expected 4 lines in flat branch list, got %d:\n%s", len(lines), out)
@@ -611,7 +611,7 @@ func TestShortcutsOverlayContainsAllKeybindings(t *testing.T) {
 		"B", "Z", "e", "w", ",",
 		"b", "enter", "M", "n | d", "R", "ctrl+y", "ctrl+r",
 		"d", "C", "m", "gl",
-		"s | S", "p | enter", "a | d", "o | E",
+		"s | S", "enter", "p", "a | d", "o | E",
 	}
 
 	for _, k := range expectedKeys {

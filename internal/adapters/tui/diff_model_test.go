@@ -162,3 +162,43 @@ func TestSplitHunkMotions(t *testing.T) {
 	}
 }
 
+func TestExpandDiffTabs(t *testing.T) {
+	if got := expandDiffTabs("\t\t[InlineData(\"CreateAccount\")]\r", 4); got != "        [InlineData(\"CreateAccount\")]" {
+		t.Errorf("expandDiffTabs = %q", got)
+	}
+	if got := expandDiffTabs("a\tb", 4); got != "a   b" {
+		t.Errorf("tab stop alignment failed: %q", got)
+	}
+}
+
+func TestParseHunkHeader(t *testing.T) {
+	r, ctx := parseHunkHeader("@@ -8,7 +8,6 @@ public sealed class AccountPublicApiCatalogTests")
+	if r != "@@ -8,7 +8,6 @@" {
+		t.Errorf("range = %q, want @@ -8,7 +8,6 @@", r)
+	}
+	if ctx != "public sealed class AccountPublicApiCatalogTests" {
+		t.Errorf("context = %q", ctx)
+	}
+}
+
+func TestComputeInlineDiff(t *testing.T) {
+	oldSpans, newSpans := computeInlineDiff(
+		`[InlineData("BlockAccount")]`,
+		`[InlineData("UnblockAccount")]`,
+	)
+	var oldEmph, newEmph string
+	for _, s := range oldSpans {
+		if s.Emphasized {
+			oldEmph += s.Text
+		}
+	}
+	for _, s := range newSpans {
+		if s.Emphasized {
+			newEmph += s.Text
+		}
+	}
+	if oldEmph != "B" || newEmph != "Unb" {
+		t.Errorf("inline diff emphasized old=%q new=%q, want B and Unb", oldEmph, newEmph)
+	}
+}
+

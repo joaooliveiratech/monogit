@@ -11,6 +11,7 @@ func (m *Model) handleTick() (tea.Model, tea.Cmd) {
 	if len(m.repos) > 0 && !m.fetchingAll {
 		m.fetchingAll = true
 		m.statusMsg = "Auto-fetching..."
+		m.startBulkProgress("Fetching", len(m.repos))
 		for i := range m.repos {
 			m.repos[i].Fetching = true
 		}
@@ -33,24 +34,52 @@ func (m *Model) handleStartupRepos(msg startupReposMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleRepoScanned(msg repoScannedMsg) (tea.Model, tea.Cmd) {
+	selectedPath := ""
+	if r := m.selectedRepo(); r != nil {
+		selectedPath = r.Path
+	}
+
 	m.repos = msg.repos
 	m.invalidateFilterCache()
 	m.scanning = false
 	m.splashReady = true
 	m.maybeHideSplash()
+
 	if len(m.repos) == 0 {
+		m.cursor = 0
 		m.clearCachedRepoDetailState()
 		m.detailLoading = false
 		m.statusMsg = "No Git repositories found."
-		return m, tea.Batch(m.saveStartupReposCmd(m.rootPath, m.repos), tickCmd(m.fetchInterval))
+		cmds := []tea.Cmd{m.saveStartupReposCmd(m.rootPath, m.repos)}
+		if !m.fetchTickerStarted {
+			m.fetchTickerStarted = true
+			cmds = append(cmds, tickCmd(m.fetchInterval))
+		}
+		return m, tea.Batch(cmds...)
 	}
+
+	if selectedPath != "" {
+		if idx := m.findRepoIndexByPath(selectedPath); idx >= 0 {
+			m.cursor = idx
+		} else if m.cursor >= len(m.repos) {
+			m.cursor = 0
+		}
+	} else if m.cursor >= len(m.repos) {
+		m.cursor = 0
+	}
+	m.syncCursorToFilter()
+
 	m.refreshViewports()
-	return m, tea.Batch(
+	cmds := []tea.Cmd{
 		m.refreshAllStatusCmd(m.repos),
 		m.refreshSelectedRepoDetailCmd(),
 		m.saveStartupReposCmd(m.rootPath, m.repos),
-		tickCmd(m.fetchInterval),
-	)
+	}
+	if !m.fetchTickerStarted {
+		m.fetchTickerStarted = true
+		cmds = append(cmds, tickCmd(m.fetchInterval))
+	}
+	return m, tea.Batch(cmds...)
 }
 
 func (m *Model) maybeHideSplash() {
@@ -86,11 +115,11 @@ func (m *Model) handleRepoStatus(msg repoStatusMsg) (tea.Model, tea.Cmd) {
 		}
 
 		if msg.err != nil {
-			r.Error = msg.err.Error()
+			r.Error = redactSensitiveText(msg.err.Error())
 		} else {
 			r.Error = ""
 		}
-		m.healthCache.valid = false
+		m.invalidateFilterCache()
 	}
 	m.refreshViewports()
 	return m, nil
@@ -147,13 +176,17 @@ func (m *Model) handleRepoDetail(msg repoDetailMsg) (tea.Model, tea.Cmd) {
 		updatedAt:      time.Now(),
 	}
 
-	if msg.index >= 0 && msg.index < len(m.repos) {
+	if msg.index >= 0 && msg.index < len(m.repos) && m.repos[msg.index].Path == msg.path {
 		m.repos[msg.index].ModifiedCount = msg.modified
 		m.repos[msg.index].UntrackedCount = msg.untracked
+	} else if idx := m.findRepoIndexByPath(msg.path); idx >= 0 {
+		m.repos[idx].ModifiedCount = msg.modified
+		m.repos[idx].UntrackedCount = msg.untracked
 	}
 
 	r := m.selectedRepo()
 	if r == nil || r.Path != msg.path {
+		m.invalidateFilterCache()
 		m.refreshViewports()
 		return m, nil
 	}
@@ -182,6 +215,7 @@ func (m *Model) handleRepoDetail(msg repoDetailMsg) (tea.Model, tea.Cmd) {
 	r.HasConflicts = msg.hasConflicts
 	r.IsStale = msg.isStale
 	r.HasUnpushedTag = msg.hasUnpushedTag
+	m.invalidateFilterCache()
 	m.refreshViewports()
 	return m, nil
 }
@@ -233,6 +267,7 @@ func (m *Model) handleFetchDone(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.statusMsg = "✓ Fetch complete"
 		}
+		m.invalidateRepoDetail(r.Path)
 		return m, tea.Batch(m.refreshStatusCmd(fetchMsg.index, r.Path), m.refreshCachedRepoDetailCmd(fetchMsg.index, r.Path))
 	}
 	return m, nil
@@ -240,16 +275,26 @@ func (m *Model) handleFetchDone(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *Model) handleFetchAllDone(msg fetchAllDoneMsg) (tea.Model, tea.Cmd) {
 	m.fetchingAll = false
+	m.clearBulkProgress()
 	now := time.Now()
 	for i := range m.repos {
 		m.repos[i].Fetching = false
-		if msg.err == nil {
+		if len(msg.results) == 0 && msg.err == nil {
 			m.repos[i].LastFetch = now
 		}
 	}
 
+	var okCount, failedCount int
 	if len(msg.results) > 0 {
 		for _, res := range msg.results {
+			if res.Err == nil {
+				okCount++
+				if res.Index >= 0 && res.Index < len(m.repos) {
+					m.repos[res.Index].LastFetch = now
+				}
+			} else {
+				failedCount++
+			}
 			m.appendCommandLog(CommandLogEntry{
 				Time:     now,
 				RepoName: res.Name,
@@ -260,12 +305,19 @@ func (m *Model) handleFetchAllDone(msg fetchAllDoneMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	if msg.err != nil {
+	if failedCount > 0 {
+		m.statusMsg = fmt.Sprintf("✗ Fetch all: %d ok, %d failed (see log 'o')", okCount, failedCount)
+	} else if msg.err != nil {
 		m.statusMsg = "✗ Fetch all finished with errors (see log 'o')"
+	} else if okCount > 0 {
+		m.statusMsg = fmt.Sprintf("✓ Fetch all complete (%d repos)", okCount)
 	} else {
 		m.statusMsg = "✓ Fetch all complete"
 	}
 
+	if r := m.selectedRepo(); r != nil {
+		m.invalidateRepoDetail(r.Path)
+	}
 	return m, tea.Batch(m.refreshAllStatusCmd(m.repos), m.refreshSelectedRepoDetailCmd())
 }
 
@@ -289,9 +341,11 @@ func (m *Model) handlePullDone(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				m.statusMsg = "✓ Pull complete"
 			}
+			m.invalidateRepoDetail(r.Path)
 			return m, tea.Batch(m.refreshStatusCmd(msg.index, r.Path), m.refreshCachedRepoDetailCmd(msg.index, r.Path))
 		}
 	case pullAllDoneMsg:
+		m.clearBulkProgress()
 		for i := range m.repos {
 			m.repos[i].Pulling = false
 		}
@@ -315,14 +369,23 @@ func (m *Model) handlePullDone(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.statusMsg = "✓ Pull all complete"
 		}
+		if r := m.selectedRepo(); r != nil {
+			m.invalidateRepoDetail(r.Path)
+		}
 		return m, tea.Batch(m.refreshAllStatusCmd(m.repos), m.refreshSelectedRepoDetailCmd())
 	}
 	return m, nil
 }
 
 func (m *Model) handleCommitDone(msg commitDoneMsg) (tea.Model, tea.Cmd) {
-	if msg.index >= 0 && msg.index < len(m.repos) {
-		r := &m.repos[msg.index]
+	idx := msg.index
+	if msg.repoPath != "" {
+		if found := m.findRepoIndexByPath(msg.repoPath); found >= 0 {
+			idx = found
+		}
+	}
+	if idx >= 0 && idx < len(m.repos) {
+		r := &m.repos[idx]
 		r.Committing = false
 		m.appendCommandLog(CommandLogEntry{
 			Time:     time.Now(),
@@ -334,15 +397,23 @@ func (m *Model) handleCommitDone(msg commitDoneMsg) (tea.Model, tea.Cmd) {
 		m.activePanel = RepoPanel
 		m.commitStep = StepAddOption
 		m.commitMode = CommitModeAll
-		if msg.err == nil {
+		if msg.err != nil {
+			m.statusMsg = fmt.Sprintf("✗ Commit failed for %s (see log 'o')", r.Name)
+		} else if sel := m.selectedRepo(); sel != nil && sel.Path == r.Path {
 			_, _ = m.promptConfirm("Commit successful! Push now?", "", "push")
+		} else {
+			m.statusMsg = fmt.Sprintf("✓ Commit complete for %s", r.Name)
 		}
-		return m, tea.Batch(m.refreshStatusCmd(msg.index, r.Path), m.refreshCachedRepoDetailCmd(msg.index, r.Path))
+		m.invalidateRepoDetail(r.Path)
+		return m, tea.Batch(m.refreshStatusCmd(idx, r.Path), m.refreshCachedRepoDetailCmd(idx, r.Path))
 	}
 	return m, nil
 }
 
 func (m *Model) handleGitFiles(msg gitFilesMsg) (tea.Model, tea.Cmd) {
+	if m.isRepoStale(msg.repoPath) {
+		return m, nil
+	}
 	m.files = msg.files
 	m.fileSelections = make(map[int]bool)
 	for i, f := range m.files {
@@ -375,6 +446,10 @@ func (m *Model) handleGitFiles(msg gitFilesMsg) (tea.Model, tea.Cmd) {
 	} else {
 		m.currentDiff = ""
 		m.diffViewport.SetContent("")
+		if m.commitStep == StepSelectFiles {
+			m.commitStep = StepAddOption
+			m.commitMode = CommitModeAll
+		}
 		m.statusMsg = "Working tree clean"
 	}
 	m.refreshFileViewport()
@@ -382,13 +457,18 @@ func (m *Model) handleGitFiles(msg gitFilesMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleGitDiff(msg gitDiffMsg) (tea.Model, tea.Cmd) {
-	r := m.selectedRepo()
-	if r != nil && msg.repoPath != "" && msg.repoPath != r.Path {
+	if m.isRepoStale(msg.repoPath) {
 		return m, nil
 	}
-	if msg.fileName != "" && len(m.files) > 0 {
-		if m.fileCursor < len(m.files) && m.files[m.fileCursor].Name != msg.fileName {
-			return m, nil
+	if msg.fileName != "" {
+		if m.showStashes() && m.stashFilesFocus && len(m.stashFiles) > 0 {
+			if m.stashFileCursor < len(m.stashFiles) && m.stashFiles[m.stashFileCursor] != msg.fileName {
+				return m, nil
+			}
+		} else if len(m.files) > 0 {
+			if m.fileCursor < len(m.files) && m.files[m.fileCursor].Name != msg.fileName {
+				return m, nil
+			}
 		}
 	}
 
@@ -402,7 +482,7 @@ func (m *Model) handleGitDiff(msg gitDiffMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.showDiff() {
-		m.refreshDiffViewport()
+		m.markDiffStale()
 	} else {
 		m.diffViewport.SetContent(m.renderBeautifiedDiff(m.currentDiff))
 	}
@@ -411,6 +491,9 @@ func (m *Model) handleGitDiff(msg gitDiffMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleGitBranches(msg gitBranchesMsg) (tea.Model, tea.Cmd) {
+	if m.isRepoStale(msg.repoPath) {
+		return m, nil
+	}
 	m.branches = msg.branches
 	m.setDetailView(DetailBranches)
 	m.activePanel = LogPanel
@@ -429,11 +512,17 @@ func (m *Model) handleGitBranches(msg gitBranchesMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleStashFiles(msg stashFilesMsg) (tea.Model, tea.Cmd) {
+	if m.isRepoStale(msg.repoPath) {
+		return m, nil
+	}
 	m.stashFiles = msg.files
 	return m, nil
 }
 
 func (m *Model) handleGitStashes(msg gitStashesMsg) (tea.Model, tea.Cmd) {
+	if m.isRepoStale(msg.repoPath) {
+		return m, nil
+	}
 	m.stashes = msg.stashes
 	m.setDetailView(DetailStashes)
 	m.activePanel = LogPanel
@@ -458,6 +547,9 @@ func (m *Model) handleGitStashes(msg gitStashesMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleConflictFiles(msg conflictFilesMsg) (tea.Model, tea.Cmd) {
+	if m.isRepoStale(msg.repoPath) {
+		return m, nil
+	}
 	m.conflictFiles = msg.files
 	if len(m.conflictFiles) == 0 {
 		m.setDetailView(DetailLog)
@@ -473,6 +565,9 @@ func (m *Model) handleConflictFiles(msg conflictFilesMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleCompactDiff(msg compactDiffMsg) (tea.Model, tea.Cmd) {
+	if m.isRepoStale(msg.repoPath) {
+		return m, nil
+	}
 	m.compactChanges = msg.changes
 	m.compactFetching = false
 	if len(m.compactChanges) == 0 {
@@ -480,6 +575,8 @@ func (m *Model) handleCompactDiff(msg compactDiffMsg) (tea.Model, tea.Cmd) {
 		m.statusMsg = "No function-level changes detected"
 		return m, nil
 	}
+	m.diffViewport.SetContent(m.renderCompactDiffContent())
+	m.diffViewport.GotoTop()
 	return m, nil
 }
 
@@ -549,6 +646,7 @@ func (m *Model) handleGitOperationDone(msg any) (tea.Model, tea.Cmd) {
 			}
 		}
 	case pushAllDoneMsg:
+		m.clearBulkProgress()
 		for i := range m.repos {
 			m.repos[i].Pushing = false
 		}
@@ -717,11 +815,17 @@ func (m *Model) handleGitOperationDone(msg any) (tea.Model, tea.Cmd) {
 			}
 		}
 	case checkoutBranchDoneMsg:
-		if msg.index >= 0 && msg.index < len(m.repos) {
-			r := &m.repos[msg.index]
+		idx := msg.index
+		if msg.repoPath != "" {
+			if found := m.findRepoIndexByPath(msg.repoPath); found >= 0 {
+				idx = found
+			}
+		}
+		if idx >= 0 && idx < len(m.repos) {
+			r := &m.repos[idx]
 			r.CheckingOut = false
-			branchName := ""
-			if m.branchCursor >= 0 && m.branchCursor < len(m.branches) {
+			branchName := msg.branch
+			if branchName == "" && m.branchCursor >= 0 && m.branchCursor < len(m.branches) {
 				branchName = m.branches[m.branchCursor].Name
 			}
 			m.appendCommandLog(CommandLogEntry{
@@ -737,8 +841,8 @@ func (m *Model) handleGitOperationDone(msg any) (tea.Model, tea.Cmd) {
 				m.statusMsg = "Checked out successfully"
 				m.invalidateRepoDetail(r.Path)
 				cmd = tea.Batch(
-					m.refreshStatusCmd(msg.index, r.Path),
-					m.refreshCachedRepoDetailCmd(msg.index, r.Path),
+					m.refreshStatusCmd(idx, r.Path),
+					m.refreshCachedRepoDetailCmd(idx, r.Path),
 					m.fetchBranchesCmd(r.Path),
 				)
 			}
@@ -754,11 +858,16 @@ func (m *Model) handleGitOperationDone(msg any) (tea.Model, tea.Cmd) {
 				Output:   msg.output,
 				Error:    msg.err,
 			})
+			m.invalidateRepoDetail(r.Path)
 			if msg.err != nil {
-				m.statusMsg = "Merge failed (see log 'o')"
+				m.statusMsg = "Merge failed or has conflicts (see log 'o')"
+				cmd = tea.Batch(
+					m.refreshStatusCmd(msg.index, r.Path),
+					m.refreshCachedRepoDetailCmd(msg.index, r.Path),
+					m.fetchConflictFilesCmd(r.Path),
+				)
 			} else {
 				m.statusMsg = "Merge complete"
-				m.invalidateRepoDetail(r.Path)
 				cmd = tea.Batch(
 					m.refreshStatusCmd(msg.index, r.Path),
 					m.refreshCachedRepoDetailCmd(msg.index, r.Path),
@@ -923,6 +1032,7 @@ func (m *Model) handleGitOperationDone(msg any) (tea.Model, tea.Cmd) {
 func (m *Model) handleRefreshMsg() (tea.Model, tea.Cmd) {
 	r := m.selectedRepo()
 	if r != nil {
+		m.invalidateRepoDetail(r.Path)
 		if m.showBranches() {
 			return m, tea.Batch(m.refreshStatusCmd(m.cursor, r.Path), m.refreshCachedRepoDetailCmd(m.cursor, r.Path), m.fetchBranchesCmd(r.Path))
 		}
@@ -937,8 +1047,8 @@ func (m *Model) handleNextStepMsg() (tea.Model, tea.Cmd) {
 		if r != nil {
 			m.pushOverlay(OverlayInput)
 			m.inputAction = "commit"
+			m.commitInput.Placeholder = "Commit message..."
 			m.commitInput.Reset()
-			m.commitInput.Focus()
 			m.statusMsg = "Enter commit message..."
 			m.activePanel = CommitWizardPanel
 			m.setDetailView(DetailLog)
@@ -949,6 +1059,9 @@ func (m *Model) handleNextStepMsg() (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleRebaseCommitsMsg(msg rebaseCommitsMsg) (tea.Model, tea.Cmd) {
+	if m.isRepoStale(msg.repoPath) {
+		return m, nil
+	}
 	m.rebaseFetching = false
 	if msg.err != nil {
 		m.statusMsg = "✗ Failed to fetch commits for rebase: " + msg.err.Error()
@@ -979,6 +1092,7 @@ func (m *Model) handleRebaseDoneMsg(msg rebaseDoneMsg) (tea.Model, tea.Cmd) {
 		} else {
 			m.statusMsg = "✓ Rebase completed successfully!"
 		}
+		m.invalidateRepoDetail(r.Path)
 		return m, tea.Batch(
 			m.refreshStatusCmd(msg.index, r.Path),
 			m.refreshCachedRepoDetailCmd(msg.index, r.Path),

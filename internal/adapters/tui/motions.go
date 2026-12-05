@@ -17,7 +17,7 @@ func (m *Model) recordJump() {
 	if r == nil {
 		return
 	}
-	if len(m.jumpList) > 0 && m.jumpList[len(m.jumpList)-1] == r.Path {
+	if m.jumpIndex > 0 && m.jumpIndex <= len(m.jumpList) && m.jumpList[m.jumpIndex-1] == r.Path {
 		return
 	}
 
@@ -38,6 +38,18 @@ func (m *Model) jumpTo(steps int) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// When stepping backward from the tip of the jump list, record the current
+	// repository so jumping forward (ctrl+i) can return to it.
+	if steps < 0 && m.jumpIndex == len(m.jumpList) {
+		if r := m.selectedRepo(); r != nil && m.jumpList[len(m.jumpList)-1] != r.Path {
+			m.jumpList = append(m.jumpList, r.Path)
+			if len(m.jumpList) > maxJumpList {
+				m.jumpList = m.jumpList[len(m.jumpList)-maxJumpList:]
+				m.jumpIndex = len(m.jumpList) - 1
+			}
+		}
+	}
+
 	// jumpIndex sits one past the newest entry when the cursor has not moved
 	// through the history yet, so clamping alone would turn a forward jump from
 	// that position into a backward one.
@@ -56,12 +68,23 @@ func (m *Model) jumpTo(steps int) (tea.Model, tea.Cmd) {
 	m.jumpIndex = target
 
 	path := m.jumpList[target]
-	for i := range m.repos {
-		if m.repos[i].Path == path {
-			m.cursor = i
-			m.refreshViewports()
-			return m, m.refreshSelectedRepoDetailCmd()
+	if m.hasActiveFilter() {
+		visible := false
+		for _, fr := range m.filteredRepos() {
+			if fr.Path == path {
+				visible = true
+				break
+			}
 		}
+		if !visible {
+			m.statusMsg = "Jump target is hidden by active filter"
+			return m, nil
+		}
+	}
+	if idx := m.findRepoIndexByPath(path); idx >= 0 {
+		m.cursor = idx
+		m.refreshViewports()
+		return m, m.refreshSelectedRepoDetailCmd()
 	}
 
 	m.statusMsg = "Jump target is no longer in the list"
@@ -115,11 +138,8 @@ func (m *Model) jumpToAttention(direction, count int) (tea.Model, tea.Cmd) {
 	}
 
 	m.recordJump()
-	for i := range m.repos {
-		if m.repos[i].Path == filtered[found].Path {
-			m.cursor = i
-			break
-		}
+	if idx := m.findRepoIndexByPath(filtered[found].Path); idx >= 0 {
+		m.cursor = idx
 	}
 	m.refreshViewports()
 	return m, m.refreshSelectedRepoDetailCmd()

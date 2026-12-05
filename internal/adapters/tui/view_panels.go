@@ -113,6 +113,9 @@ func (m *Model) renderTitledPanel(width, height int, title string, content strin
 func (m *Model) renderRepoList(width, height int) string {
 	content := renderViewportWithScrollbar(m.repoViewport, m.activePanel == RepoPanel)
 	title := "[" + m.getPanelNumber(RepoPanel) + "] Repositories"
+	if m.sortMode != SortByName {
+		title += " [sort:" + m.sortMode.String() + "]"
+	}
 	if m.tagFilterActive && len(m.tagFilter) > 0 {
 		title += " [" + strings.Join(m.tagFilter, ", ") + "]"
 	}
@@ -147,8 +150,12 @@ func (m *Model) repoGutter(index int) string {
 }
 
 func (m *Model) renderRepoLine(index int, r domain.Repository, maxWidth int) string {
+	return m.renderRepoLineAt(index, index, r, maxWidth)
+}
+
+func (m *Model) renderRepoLineAt(index int, filteredIndex int, r domain.Repository, maxWidth int) string {
 	selected := index == m.cursor
-	selectedRange := m.lineSelected(RepoPanel, index)
+	selectedRange := m.lineSelected(RepoPanel, filteredIndex)
 	isSelected := selected || selectedRange
 
 	fullMode := maxWidth >= 46
@@ -249,15 +256,15 @@ func (m *Model) renderRepoLine(index int, r domain.Repository, maxWidth int) str
 			repoName = truncateRunes(repoName, availForRepoAndBranch)
 		}
 		if isSelected {
-			repoStr = lipgloss.NewStyle().Foreground(ui.ColorFg).Bold(true).Render(repoName)
+			repoStr = ui.ValueBoldStyle.Render(repoName)
 		} else {
-			repoStr = lipgloss.NewStyle().Foreground(ui.ColorFg).Render(repoName)
+			repoStr = ui.ValueStyle.Render(repoName)
 		}
 	} else {
 		if isSelected {
-			repoStr = lipgloss.NewStyle().Foreground(ui.ColorFg).Bold(true).Render(repoName)
+			repoStr = ui.ValueBoldStyle.Render(repoName)
 		} else {
-			repoStr = lipgloss.NewStyle().Foreground(ui.ColorFg).Render(repoName)
+			repoStr = ui.ValueStyle.Render(repoName)
 		}
 
 		if branchName != "" {
@@ -291,51 +298,54 @@ func (m *Model) renderRepoLine(index int, r domain.Repository, maxWidth int) str
 		line += gap + metaStr
 	}
 	if isSelected {
-		return renderActiveRow(line, maxWidth)
+		return renderActiveRow(line)
 	}
 	return line
 }
 
-func renderActiveRow(line string, width int) string {
-	_ = width
+func renderActiveRow(line string) string {
 	return ui.SelectedItemStyle.Render(line)
 }
 
 func (m *Model) repoHealthBadges(r domain.Repository, isSelected bool) []string {
-	indicatorStyle := lipgloss.NewStyle().Bold(true)
-
-	fgWarning := ui.ColorWarning
-	fgAmber := ui.ColorAmber
-	fgOrange := ui.ColorOrange
-	fgCyan := ui.ColorCyan
-
 	var badges []string
 	if r.IsDetached {
-		badges = append(badges, indicatorStyle.Foreground(fgWarning).Render("DET"))
+		badges = append(badges, ui.BadgeWarningStyle.Render("DET"))
 	}
 	if !r.IsDetached && !r.HasUpstream && r.Branch != "" {
-		badges = append(badges, indicatorStyle.Foreground(fgAmber).Render("UP"))
+		badges = append(badges, ui.BadgeAmberStyle.Render("UP"))
 	}
 	if r.IsStale {
-		badges = append(badges, indicatorStyle.Foreground(fgOrange).Render("ST"))
+		badges = append(badges, ui.BadgeOrangeStyle.Render("ST"))
 	}
 	if r.HasUnpushedTag {
-		badges = append(badges, indicatorStyle.Foreground(fgCyan).Render("TG"))
+		badges = append(badges, ui.BadgeCyanStyle.Render("TG"))
 	}
 	return badges
+}
+
+func formatCountTitle(label string, count int, repoName string) string {
+	title := label
+	if count > 0 {
+		title = fmt.Sprintf("%s (%d)", label, count)
+	}
+	if repoName != "" {
+		return title + " · " + repoName
+	}
+	return title
 }
 
 func (m *Model) renderDetailPanel(width, height int) string {
 	r := m.selectedRepo()
 
 	if r == nil {
-		return ui.RightPanelStyle.Render("No repository selected")
+		return m.renderTitledPanel(width, height, "Details", ui.SubtleStyle.Render("  No repository selected"), false, ui.ColorCyan)
 	}
 
 	var panelNum, panelLabel string
 	if m.activePanel == CommandLogPanel {
 		panelNum = m.getPanelNumber(CommandLogPanel)
-		panelLabel = "Command Log"
+		panelLabel = formatCountTitle("Command Log", len(m.commandLogs), "")
 	} else if m.activePanel == ConfigPanel {
 		panelNum = m.getPanelNumber(ConfigPanel)
 		panelLabel = "Configuration"
@@ -344,46 +354,67 @@ func (m *Model) renderDetailPanel(width, height int) string {
 		panelLabel = "Interactive Rebase · " + r.Name
 	} else if m.showConflicts() {
 		panelNum = m.getPanelNumber(ConflictPanel)
-		panelLabel = "Conflicts · " + r.Name
+		panelLabel = formatCountTitle("Conflicts", len(m.conflictFiles), r.Name)
 	} else {
 		panelNum = m.getPanelNumber(LogPanel)
 
 		var label string
 		if m.showFiles() {
-			label = "Files · " + r.Name
+			label = formatCountTitle("Files", len(m.files), r.Name)
 		} else if m.showBranches() {
-			label = "Branches · " + r.Name
+			label = formatCountTitle("Branches", len(m.branches), r.Name)
 		} else if m.showStashes() {
-			label = "Stashes · " + r.Name
+			label = formatCountTitle("Stashes", len(m.stashes), r.Name)
 		} else {
 			label = "Repository · " + r.Name
 		}
 		panelLabel = label
 	}
 
+	innerHeight := height - 2
+	if innerHeight < 1 {
+		innerHeight = 1
+	}
+
 	var content string
 	if m.activePanel == CommandLogPanel {
 		content = renderViewportWithScrollbar(m.logViewport, m.activePanel == CommandLogPanel)
 	} else if m.activePanel == ConfigPanel {
-		content = m.renderConfigPanel(width)
+		content = m.renderConfigPanel(width, innerHeight)
 	} else if m.activePanel == RebasePanel {
-		content = m.renderRebasePanel(width)
+		content = m.renderRebasePanel(width, innerHeight)
 	} else if m.showConflicts() {
-		content = m.renderConflictList(width)
+		content = m.renderConflictList(width, innerHeight)
 	} else if m.showFiles() {
 		content = m.renderFilesWorkspace(width)
 	} else if m.showBranches() {
-		content = lipgloss.JoinVertical(lipgloss.Left,
-			m.renderBranchesList(width),
-			"",
-			m.renderBranchPreview(width),
-		)
+		preview := m.renderBranchPreview(width)
+		previewHeight := 0
+		if preview != "" {
+			previewHeight = lipgloss.Height(preview) + 1 // +1 for blank separator line
+		}
+		listHeight := innerHeight - previewHeight
+		if listHeight < 3 {
+			// On very short terminals, prioritize showing the scrollable branch list.
+			preview = ""
+			listHeight = innerHeight
+		}
+		branchList := m.renderBranchesList(width, listHeight)
+		if preview != "" {
+			content = lipgloss.JoinVertical(lipgloss.Left,
+				branchList,
+				"",
+				preview,
+			)
+		} else {
+			content = branchList
+		}
 	} else if m.showStashes() {
-		content = m.renderStashList(width)
+		content = m.renderStashList(width, innerHeight)
 	} else {
 		overview := m.renderRepoOverviewHeader(width, r)
 		overviewHeight := lipgloss.Height(overview)
-		commitsHeight := height - 2 - overviewHeight
+		commitsHeight := innerHeight - overviewHeight
 		if commitsHeight < 3 {
 			commitsHeight = 3
 		}
@@ -400,9 +431,7 @@ func (m *Model) renderDetailPanel(width, height int) string {
 		content = m.renderRepoTagsSection(width)
 	}
 
-	content = clipRenderedContent(content, height-2)
-
-	active := m.activePanel == LogPanel || m.activePanel == DiffPanel || m.activePanel == CommandLogPanel || m.activePanel == ConflictPanel || m.tagAssignModal()
+	active := m.activePanel == LogPanel || m.activePanel == DiffPanel || m.activePanel == CommandLogPanel || m.activePanel == ConflictPanel || m.activePanel == ConfigPanel || m.activePanel == RebasePanel || m.tagAssignModal()
 	accent := ui.ColorCyan
 	return m.renderTitledPanel(width, height, "["+panelNum+"] "+panelLabel, content, active, accent)
 }
@@ -416,14 +445,15 @@ func (m *Model) renderFilesWorkspace(width int) string {
 
 	diffFileName := ""
 	if m.fileCursor < len(m.files) {
-		diffFileName = " — " + m.files[m.fileCursor].Name
-		if len(diffFileName) > 40 {
-			diffFileName = " — …" + diffFileName[len(diffFileName)-36:]
-		}
+		diffFileName = " — " + truncatePathLeft(m.files[m.fileCursor].Name, 36)
 	}
 	var diffContent string
 	if m.compactDiff {
-		diffContent = m.renderCompactDiffContent()
+		if m.compactFetching {
+			diffContent = ui.SpinnerStyle.Render("  " + m.spinnerView() + " Loading compact diff…")
+		} else {
+			diffContent = renderViewportWithScrollbar(m.diffViewport, m.activePanel == DiffPanel)
+		}
 	} else if m.diffFetching {
 		diffContent = ui.SpinnerStyle.Render("  " + m.spinnerView() + " Loading diff…")
 	} else if m.currentDiff == "" {
@@ -437,8 +467,8 @@ func (m *Model) renderFilesWorkspace(width int) string {
 		return lipgloss.JoinVertical(lipgloss.Left, listContent, diffHeader, diffContent)
 	}
 
-	filePaneWidth := m.fileViewport.Width() + 1
-	diffPaneWidth := m.diffViewport.Width() + 1
+	filePaneWidth := m.fileViewport.Width() + 2
+	diffPaneWidth := m.diffViewport.Width() + 2
 	filesHeader := ui.DiffTabStyle(m.activePanel == LogPanel).Width(filePaneWidth).Render("[" + m.getPanelNumber(LogPanel) + "] Files (" + fmt.Sprint(len(m.files)) + ")")
 	diffHeader := diffTitleStyle.Width(diffPaneWidth).Render("[" + m.getPanelNumber(DiffPanel) + "] Diff" + diffFileName)
 	filesPane := lipgloss.NewStyle().Width(filePaneWidth).Render(lipgloss.JoinVertical(lipgloss.Left, filesHeader, listContent))
@@ -465,23 +495,6 @@ func clipToBox(content string, width, height int) string {
 		}
 	}
 	return strings.Join(lines, "\n")
-}
-
-func clipRenderedContent(content string, maxLines int) string {
-	if maxLines <= 0 {
-		return ""
-	}
-	// Count newlines without allocating a slice; return a prefix of the string.
-	count := 0
-	for i := 0; i < len(content); i++ {
-		if content[i] == '\n' {
-			count++
-			if count >= maxLines {
-				return content[:i]
-			}
-		}
-	}
-	return content
 }
 
 func compactAge(ageStr string) string {
@@ -555,34 +568,37 @@ func (m *Model) renderBeautifiedLog(log string, width int) string {
 			hash = graphAndHash
 		}
 
-		beautifiedGraph1 := ""
-		beautifiedGraph2 := ""
+		var g1, g2 strings.Builder
 		for i, char := range graphPart {
-			style := ui.GraphCharStyles[i%len(ui.GraphCharStyles)]
+			idx := i % len(ui.GraphCharStyles)
+			style := ui.GraphCharStyles[idx]
 			switch char {
 			case '*':
-				beautifiedGraph1 += style.Copy().Bold(true).Render("●")
-				beautifiedGraph2 += style.Render("│")
+				g1.WriteString(ui.GraphCharBoldStyles[idx].Render("●"))
+				g2.WriteString(style.Render("│"))
 			case '|':
-				beautifiedGraph1 += style.Render("│")
-				beautifiedGraph2 += style.Render("│")
+				s := style.Render("│")
+				g1.WriteString(s)
+				g2.WriteString(s)
 			case '/':
-				beautifiedGraph1 += style.Render("╯")
-				beautifiedGraph2 += " "
+				g1.WriteString(style.Render("╯"))
+				g2.WriteByte(' ')
 			case '\\':
-				beautifiedGraph1 += style.Render("╰")
-				beautifiedGraph2 += " "
+				g1.WriteString(style.Render("╰"))
+				g2.WriteByte(' ')
 			case '_':
-				beautifiedGraph1 += style.Render("─")
-				beautifiedGraph2 += " "
+				g1.WriteString(style.Render("─"))
+				g2.WriteByte(' ')
 			case ' ':
-				beautifiedGraph1 += " "
-				beautifiedGraph2 += " "
+				g1.WriteByte(' ')
+				g2.WriteByte(' ')
 			default:
-				beautifiedGraph1 += style.Render(string(char))
-				beautifiedGraph2 += " "
+				g1.WriteString(style.Render(string(char)))
+				g2.WriteByte(' ')
 			}
 		}
+		beautifiedGraph1 := g1.String()
+		beautifiedGraph2 := g2.String()
 
 		subject := parts[2]
 		prNum := ""
@@ -628,7 +644,7 @@ func (m *Model) renderBeautifiedLog(log string, width int) string {
 		if availMetaWidth < 10 {
 			availMetaWidth = 10
 		}
-		metaStr = truncateRunes(metaStr, availMetaWidth)
+		metaStr = ansi.Truncate(metaStr, availMetaWidth, "…")
 		line2 := prefix2 + ui.SubtleStyle.Render(metaStr)
 		lines = append(lines, line2)
 	}
@@ -912,7 +928,7 @@ func (m *Model) renderRepoViewportContent() string {
 		if !ok {
 			idx = 0
 		}
-		lines[i] = m.renderRepoLine(idx, repos[i], width-4)
+		lines[i] = m.renderRepoLineAt(idx, i, repos[i], width-4)
 	}
 
 	return strings.Join(lines, "\n")
@@ -923,10 +939,13 @@ func (m *Model) renderFileViewportContent() string {
 		return ""
 	}
 
-	width := m.rightPanelWidth()
+	width := m.fileViewport.Width()
+	if width <= 0 {
+		width = m.rightPanelWidth()
+	}
 	maxNameWidth := width - 15
-	if maxNameWidth < 20 {
-		maxNameWidth = 20
+	if maxNameWidth < 12 {
+		maxNameWidth = 12
 	}
 
 	if len(m.files) == 0 {
@@ -949,9 +968,9 @@ func (m *Model) renderFileListItem(index int, f domain.FileStatus, width, maxNam
 
 	var prefix string
 	if selected {
-		prefix = lipgloss.NewStyle().Foreground(ui.ColorCyan).Bold(true).Render("▶ ")
+		prefix = ui.CursorMarkerStyle.Render("▶ ")
 	} else if selectedRange {
-		prefix = lipgloss.NewStyle().Foreground(ui.ColorCyan).Bold(true).Render("┃ ")
+		prefix = ui.CursorMarkerStyle.Render("┃ ")
 	} else {
 		prefix = "  "
 	}
@@ -961,52 +980,52 @@ func (m *Model) renderFileListItem(index int, f domain.FileStatus, width, maxNam
 	cbStyle := ui.SubtleStyle
 	if selectedInList {
 		checkboxStr = "●"
-		cbStyle = lipgloss.NewStyle().Foreground(ui.ColorSuccess).Bold(true)
+		cbStyle = ui.SuccessStyle
 	}
 	checkbox := cbStyle.Render(checkboxStr)
 
-	statusIcon := " "
-	statusStyle := ui.SubtleStyle
-	if f.Deleted {
-		statusIcon = "D"
-		statusStyle = lipgloss.NewStyle().Foreground(ui.ColorError).Bold(true)
-	} else if f.Untracked {
-		statusIcon = "?"
-		statusStyle = lipgloss.NewStyle().Foreground(ui.ColorError).Bold(true)
-	} else if f.Modified {
-		statusIcon = "M"
-		statusStyle = lipgloss.NewStyle().Foreground(ui.ColorError).Bold(true)
-	} else if f.Staged {
-		statusIcon = "A"
-		statusStyle = lipgloss.NewStyle().Foreground(ui.ColorSuccess).Bold(true)
-	}
+	statusIcon, statusStyle := diffFileBadge(f)
 	statusInd := statusStyle.Render(statusIcon)
 
-	name := f.Name
-	if len(name) > maxNameWidth {
-		name = "…" + name[len(name)-maxNameWidth+1:]
-	}
+	name := truncatePathLeft(f.Name, maxNameWidth)
 
-	nameStyle := lipgloss.NewStyle().Foreground(ui.ColorFg)
+	var nameStr string
 	if isSelected {
-		nameStyle = nameStyle.Bold(true)
+		nameStr = ui.ValueBoldStyle.Render(name)
+	} else {
+		nameStr = ui.ValueStyle.Render(name)
 	}
-	nameStr := nameStyle.Render(name)
 
 	line := prefix + checkbox + " " + statusInd + "  " + nameStr
 	if isSelected {
-		return renderActiveRow(line, width-4)
+		return renderActiveRow(line)
 	}
 	return line
 }
 
-func (m *Model) renderBranchesList(width int) string {
+func (m *Model) renderBranchesList(width, height int) string {
 	if len(m.branches) == 0 {
 		return ui.SubtleStyle.Render("  No branches found")
 	}
 
-	lines := make([]string, 0, len(m.branches))
-	for i, b := range m.branches {
+	if height <= 0 {
+		height = len(m.branches)
+	}
+	m.branchScroll = keepCursorVisible(m.branchScroll, m.branchCursor, height, len(m.branches))
+
+	hasScrollbar := len(m.branches) > height
+	rowWidth := width - 4
+	if hasScrollbar {
+		rowWidth = width - 5
+	}
+	if rowWidth < 12 {
+		rowWidth = 12
+	}
+
+	end := min(m.branchScroll+height, len(m.branches))
+	lines := make([]string, 0, end-m.branchScroll)
+	for i := m.branchScroll; i < end; i++ {
+		b := m.branches[i]
 		selected := i == m.branchCursor
 		selectedRange := m.lineSelected(LogPanel, i) && m.showBranches()
 		isSelected := selected || selectedRange
@@ -1022,19 +1041,7 @@ func (m *Model) renderBranchesList(width int) string {
 			prefix = "  "
 		}
 
-		nameStyle := lipgloss.NewStyle().Foreground(ui.ColorFg)
-		if isSelected {
-			nameStyle = nameStyle.Bold(true)
-		} else if b.IsWorktree {
-			nameStyle = lipgloss.NewStyle().Foreground(ui.ColorCyan)
-		}
-		nameStr := nameStyle.Render(b.Name)
-
-		if isSelected && b.IsCurrent {
-			nameStr = ui.CleanStyle.Render("✓ ") + nameStr
-		}
-
-		indicators := []string{}
+		indicators := make([]string, 0, 3)
 		if b.IsLocal {
 			indicators = append(indicators, "local")
 		}
@@ -1045,29 +1052,50 @@ func (m *Model) renderBranchesList(width int) string {
 			indicators = append(indicators, "worktree")
 		}
 
-		scopeText := strings.Join(indicators, " · ")
-		scopeStr := ui.SubtleStyle.Render(scopeText)
+		scopeStr := ui.SubtleStyle.Render(strings.Join(indicators, " · "))
 
 		wtBadge := ""
 		if b.IsWorktree {
 			wtBadge = " " + lipgloss.NewStyle().Background(ui.ColorCyan).Foreground(ui.ColorBg).Bold(true).Render("WT")
 		}
 
+		currentPrefix := ""
+		if isSelected && b.IsCurrent {
+			currentPrefix = ui.CleanStyle.Render("✓ ")
+		}
+
+		scopeLen := lipgloss.Width(scopeStr)
+		fixedLeft := lipgloss.Width(prefix) + lipgloss.Width(currentPrefix) + lipgloss.Width(wtBadge)
+		availName := rowWidth - fixedLeft - scopeLen - 1
+		if availName < 4 {
+			availName = 4
+		}
+
+		nameStyle := lipgloss.NewStyle().Foreground(ui.ColorFg)
+		if isSelected {
+			nameStyle = nameStyle.Bold(true)
+		} else if b.IsWorktree {
+			nameStyle = lipgloss.NewStyle().Foreground(ui.ColorCyan)
+		}
+		nameStr := currentPrefix + nameStyle.Render(truncateRunes(b.Name, availName))
+
 		leftPart := prefix + nameStr + wtBadge
 		leftLen := lipgloss.Width(leftPart)
-		scopeLen := lipgloss.Width(scopeStr)
 
-		padLen := (width - 4) - leftLen - scopeLen
+		padLen := rowWidth - leftLen - scopeLen
 		if padLen < 1 {
 			padLen = 1
 		}
-		padSpaces := strings.Repeat(" ", padLen)
 
-		line := leftPart + padSpaces + scopeStr
+		line := leftPart + strings.Repeat(" ", padLen) + scopeStr
 		if isSelected {
-			line = renderActiveRow(line, width-4)
+			line = renderActiveRow(line)
 		}
 		lines = append(lines, line)
+	}
+
+	if hasScrollbar {
+		return renderScrollbarLines(lines, m.branchScroll, height, len(m.branches), rowWidth, m.activePanel == LogPanel)
 	}
 	return strings.Join(lines, "\n")
 }
@@ -1118,13 +1146,55 @@ func (m *Model) renderBranchPreview(width int) string {
 	return lipgloss.JoinVertical(lipgloss.Left, lines...)
 }
 
-func (m *Model) renderStashList(width int) string {
+func (m *Model) renderStashList(width, height int) string {
 	if len(m.stashes) == 0 {
 		return ui.SubtleStyle.Render("  No stashes found")
 	}
 
-	lines := make([]string, 0, len(m.stashes))
-	for i, s := range m.stashes {
+	if height <= 0 {
+		height = len(m.stashes) + len(m.stashFiles) + 3
+	}
+
+	stashHeight := height
+	filesHeight := 0
+	diffHeight := 0
+	if m.stashFiles != nil {
+		if m.stashFilesFocus && height >= 12 {
+			stashHeight = max(height/4, 2)
+			filesHeight = max(height/4, 2)
+			diffHeight = height - stashHeight - filesHeight - 4 // blank + headers
+			if diffHeight < 3 {
+				diffHeight = 0
+				filesHeight = max(height/3, 3)
+				stashHeight = max(height-filesHeight-2, 2)
+			}
+		} else if height >= 8 {
+			filesHeight = max(height/3, 3)
+			stashHeight = height - filesHeight - 2 // 2 lines for blank + "── Files ──" header
+			if stashHeight < 3 {
+				stashHeight = 3
+				filesHeight = max(height-stashHeight-2, 1)
+			}
+		} else {
+			stashHeight = max(height-3, 1)
+			filesHeight = max(height-stashHeight-2, 0)
+		}
+	}
+
+	m.stashScroll = keepCursorVisible(m.stashScroll, m.stashCursor, stashHeight, len(m.stashes))
+	hasStashBar := len(m.stashes) > stashHeight
+	rowWidth := width - 4
+	if hasStashBar {
+		rowWidth = width - 5
+	}
+	if rowWidth < 12 {
+		rowWidth = 12
+	}
+
+	end := min(m.stashScroll+stashHeight, len(m.stashes))
+	stashLines := make([]string, 0, end-m.stashScroll)
+	for i := m.stashScroll; i < end; i++ {
+		s := m.stashes[i]
 		selected := i == m.stashCursor
 		selectedRange := m.lineSelected(LogPanel, i) && m.showStashes()
 		isSelected := selected || selectedRange
@@ -1142,44 +1212,122 @@ func (m *Model) renderStashList(width int) string {
 		}
 		indexStr := indexStyle.Render(fmt.Sprintf("stash@{%d}", s.Index))
 
+		availMsg := rowWidth - lipgloss.Width(prefix) - lipgloss.Width(indexStr) - 1
+		if availMsg < 4 {
+			availMsg = 4
+		}
+
 		msgStyle := lipgloss.NewStyle().Foreground(ui.ColorFg)
 		if isSelected {
 			msgStyle = msgStyle.Bold(true)
 		}
-		msgStr := msgStyle.Render(" " + s.Message)
+		msgStr := msgStyle.Render(" " + truncateRunes(s.Message, availMsg))
 
 		line := prefix + indexStr + msgStr
 		if isSelected {
-			line = renderActiveRow(line, width-4)
+			line = renderActiveRow(line)
 		}
-		lines = append(lines, line)
+		stashLines = append(stashLines, line)
 	}
 
-	if m.stashFiles != nil {
-		lines = append(lines, "", ui.SubtleStyle.Render("  ── Files ──"))
-		if len(m.stashFiles) == 0 {
-			lines = append(lines, ui.SubtleStyle.Render("   (no files)"))
+	var topSection string
+	if hasStashBar {
+		topSection = renderScrollbarLines(stashLines, m.stashScroll, stashHeight, len(m.stashes), rowWidth, m.activePanel == LogPanel && !m.stashFilesFocus)
+	} else {
+		topSection = strings.Join(stashLines, "\n")
+	}
+
+	if m.stashFiles == nil || filesHeight <= 0 {
+		return topSection
+	}
+
+	filesHeader := ui.SubtleStyle.Render(fmt.Sprintf("  ── Files (%d) ──", len(m.stashFiles)))
+	if len(m.stashFiles) == 0 {
+		return lipgloss.JoinVertical(lipgloss.Left, topSection, "", filesHeader, ui.SubtleStyle.Render("   (no files)"))
+	}
+
+	m.stashFileScroll = keepCursorVisible(m.stashFileScroll, m.stashFileCursor, filesHeight, len(m.stashFiles))
+	hasFileBar := len(m.stashFiles) > filesHeight
+	fileRowWidth := width - 4
+	if hasFileBar {
+		fileRowWidth = width - 5
+	}
+	if fileRowWidth < 12 {
+		fileRowWidth = 12
+	}
+
+	fileEnd := min(m.stashFileScroll+filesHeight, len(m.stashFiles))
+	fileLines := make([]string, 0, fileEnd-m.stashFileScroll)
+	for i := m.stashFileScroll; i < fileEnd; i++ {
+		f := truncateRunes(m.stashFiles[i], max(fileRowWidth-5, 4))
+		if m.stashFilesFocus && i == m.stashFileCursor {
+			fileLines = append(fileLines, renderActiveRow(lipgloss.NewStyle().Foreground(ui.ColorCyan).Bold(true).Render("   ▶ ")+f))
 		} else {
-			for i, f := range m.stashFiles {
-				if m.stashFilesFocus && i == m.stashFileCursor {
-					lines = append(lines, lipgloss.NewStyle().Foreground(ui.ColorCyan).Bold(true).Render("   ▶ ")+f)
-				} else {
-					lines = append(lines, "     "+f)
-				}
-			}
+			fileLines = append(fileLines, "     "+f)
 		}
 	}
 
-	return strings.Join(lines, "\n")
+	var filesSection string
+	if hasFileBar {
+		filesSection = renderScrollbarLines(fileLines, m.stashFileScroll, filesHeight, len(m.stashFiles), fileRowWidth, m.stashFilesFocus)
+	} else {
+		filesSection = strings.Join(fileLines, "\n")
+	}
+
+	if diffHeight > 0 && m.stashFilesFocus {
+		diffFileName := ""
+		if m.stashFileCursor < len(m.stashFiles) {
+			diffFileName = " — " + truncatePathLeft(m.stashFiles[m.stashFileCursor], 36)
+		}
+		diffTitleStyle := ui.DiffTabStyle(m.activePanel == DiffPanel)
+		if m.activePanel == DiffPanel {
+			diffTitleStyle = diffTitleStyle.Bold(true)
+		}
+		diffHeader := diffTitleStyle.Width(width - 2).Render("Diff" + diffFileName)
+		m.diffViewport.SetWidth(max(width-4, 10))
+		m.diffViewport.SetHeight(diffHeight)
+		var diffBody string
+		if m.diffFetching {
+			diffBody = ui.SpinnerStyle.Render("  " + m.spinnerView() + " Loading diff…")
+		} else if m.currentDiff == "" {
+			diffBody = ui.SubtleStyle.Render("  No diff available")
+		} else {
+			diffBody = renderViewportWithScrollbar(m.diffViewport, m.activePanel == DiffPanel)
+		}
+		return lipgloss.JoinVertical(lipgloss.Left, topSection, "", filesHeader, filesSection, diffHeader, diffBody)
+	}
+
+	return lipgloss.JoinVertical(lipgloss.Left, topSection, "", filesHeader, filesSection)
 }
 
-func (m *Model) renderConflictList(width int) string {
+func (m *Model) renderConflictList(width, height int) string {
 	if len(m.conflictFiles) == 0 {
 		return ui.SubtleStyle.Render("  No merge conflicts found")
 	}
 
-	lines := make([]string, 0, len(m.conflictFiles))
-	for i, c := range m.conflictFiles {
+	hint := ui.SubtleStyle.Render("  Press enter to resolve the selected file with the mergetool")
+	listHeight := height - 2 // reserve blank line + hint
+	if listHeight < 1 {
+		listHeight = height
+	}
+	if listHeight <= 0 {
+		listHeight = len(m.conflictFiles)
+	}
+
+	m.conflictScroll = keepCursorVisible(m.conflictScroll, m.conflictCursor, listHeight, len(m.conflictFiles))
+	hasBar := len(m.conflictFiles) > listHeight
+	rowWidth := width - 4
+	if hasBar {
+		rowWidth = width - 5
+	}
+	if rowWidth < 12 {
+		rowWidth = 12
+	}
+
+	end := min(m.conflictScroll+listHeight, len(m.conflictFiles))
+	lines := make([]string, 0, end-m.conflictScroll)
+	for i := m.conflictScroll; i < end; i++ {
+		c := m.conflictFiles[i]
 		selected := i == m.conflictCursor
 		selectedRange := m.lineSelected(ConflictPanel, i)
 		isSelected := selected || selectedRange
@@ -1194,22 +1342,34 @@ func (m *Model) renderConflictList(width int) string {
 		statusStyle := lipgloss.NewStyle().Foreground(ui.ColorError).Bold(true)
 		statusStr := statusStyle.Render("⬌ " + c.Status + " ")
 
+		availName := rowWidth - lipgloss.Width(prefix) - lipgloss.Width(statusStr)
+		if availName < 4 {
+			availName = 4
+		}
 		nameStyle := lipgloss.NewStyle().Foreground(ui.ColorFg)
 		if isSelected {
 			nameStyle = nameStyle.Bold(true)
 		}
-		nameStr := nameStyle.Render(c.Name)
+		nameStr := nameStyle.Render(truncateRunes(c.Name, availName))
 
 		line := prefix + statusStr + nameStr
 		if isSelected {
-			line = renderActiveRow(line, width-4)
+			line = renderActiveRow(line)
 		}
 		lines = append(lines, line)
 	}
 
-	lines = append(lines, "", ui.SubtleStyle.Render("  Press enter to resolve the selected file with the mergetool"))
+	var listStr string
+	if hasBar {
+		listStr = renderScrollbarLines(lines, m.conflictScroll, listHeight, len(m.conflictFiles), rowWidth, m.activePanel == ConflictPanel)
+	} else {
+		listStr = strings.Join(lines, "\n")
+	}
 
-	return strings.Join(lines, "\n")
+	if height >= 3 {
+		return lipgloss.JoinVertical(lipgloss.Left, listStr, "", hint)
+	}
+	return listStr
 }
 
 func (m *Model) renderCompactDiffContent() string {
@@ -1240,13 +1400,13 @@ func (m *Model) renderCompactDiffContent() string {
 }
 
 func (m *Model) refreshFileViewport() {
-	m.fileViewport.SetContent(m.renderFileViewportContent())
-
 	if m.fileCursor < m.fileViewport.YOffset() {
 		m.fileViewport.SetYOffset(m.fileCursor)
-	} else if m.fileCursor >= m.fileViewport.YOffset()+m.fileViewport.Height() {
+	} else if m.fileViewport.Height() > 0 && m.fileCursor >= m.fileViewport.YOffset()+m.fileViewport.Height() {
 		m.fileViewport.SetYOffset(m.fileCursor - m.fileViewport.Height() + 1)
 	}
+
+	m.fileViewport.SetContent(m.renderFileViewportContent())
 }
 
 func (m *Model) refreshLogViewport() {
@@ -1255,6 +1415,7 @@ func (m *Model) refreshLogViewport() {
 
 func (m *Model) renderCommandLog(width int) string {
 	if len(m.commandLogs) == 0 {
+		m.commandLogLineOffs = nil
 		return ui.SubtleStyle.Render("  No commands executed yet.")
 	}
 
@@ -1263,8 +1424,13 @@ func (m *Model) renderCommandLog(width int) string {
 		contentWidth = 0
 	}
 
+	m.commandLogLineOffs = make([]int, len(m.commandLogs))
+	lineNum := 0
+
 	var sb strings.Builder
 	for i, entry := range m.commandLogs {
+		m.commandLogLineOffs[i] = lineNum
+
 		timeStr := entry.Time.Format("15:04:05")
 		repoStr := ui.BranchStyle.Render(entry.RepoName)
 		cmdStr := ui.ValueStyle.Render(entry.Command)
@@ -1281,6 +1447,7 @@ func (m *Model) renderCommandLog(width int) string {
 			headLine = ui.SelectedItemStyle.Render(headLine)
 		}
 		fmt.Fprintln(&sb, headLine)
+		lineNum++
 
 		if entry.Error != nil {
 			errText := "Error: " + entry.Error.Error()
@@ -1294,6 +1461,7 @@ func (m *Model) renderCommandLog(width int) string {
 					line = ui.SelectedItemStyle.Render(line)
 				}
 				fmt.Fprintf(&sb, "    %s\n", line)
+				lineNum++
 			}
 		}
 
@@ -1308,11 +1476,13 @@ func (m *Model) renderCommandLog(width int) string {
 					line = ui.SelectedItemStyle.Render(line)
 				}
 				fmt.Fprintf(&sb, "    %s\n", line)
+				lineNum++
 			}
 		}
 
 		if i < len(m.commandLogs)-1 {
 			sb.WriteString("\n")
+			lineNum++
 		}
 	}
 	return sb.String()
@@ -1356,59 +1526,63 @@ func (m *Model) syncScrollPositions() {
 	}
 }
 
-func renderViewportWithScrollbar(vp viewport.Model, active bool) string {
-	view := vp.View()
-	totalLines := vp.TotalLineCount()
-	visibleLines := vp.Height()
-	yOffset := vp.YOffset()
+// keepCursorVisible adjusts a vertical scroll offset so cursor stays within
+// [offset, offset+visible) while clamping offset to valid bounds.
+func keepCursorVisible(offset, cursor, visible, total int) int {
+	if visible <= 0 || total <= visible {
+		return 0
+	}
+	maxOffset := total - visible
+	offset = clamp(offset, 0, maxOffset)
+	cursor = clamp(cursor, 0, total-1)
+	if cursor < offset {
+		offset = cursor
+	} else if cursor >= offset+visible {
+		offset = cursor - visible + 1
+	}
+	return clamp(offset, 0, maxOffset)
+}
 
-	if visibleLines <= 0 || totalLines <= visibleLines {
-		return view
+// renderScrollbarLines attaches a right-edge scrollbar column to visibleLines
+// when totalLines exceeds height.
+func renderScrollbarLines(visibleLines []string, offset, height, totalLines, contentWidth int, active bool) string {
+	if height <= 0 || totalLines <= height {
+		return strings.Join(visibleLines, "\n")
 	}
 
-	lines := strings.Split(view, "\n")
-	maxWidth := vp.Width()
-	for _, line := range lines {
-		if w := lipgloss.Width(line); w > maxWidth {
-			maxWidth = w
-		}
-	}
-
-	thumbHeight := visibleLines * visibleLines / totalLines
+	thumbHeight := height * height / totalLines
 	if thumbHeight < 1 {
 		thumbHeight = 1
 	}
-	if thumbHeight > visibleLines {
-		thumbHeight = visibleLines
+	if thumbHeight > height {
+		thumbHeight = height
 	}
 
-	scrollableRange := totalLines - visibleLines
-	thumbRange := visibleLines - thumbHeight
+	scrollableRange := totalLines - height
+	thumbRange := height - thumbHeight
 
 	thumbStart := 0
 	if scrollableRange > 0 {
-		thumbStart = yOffset * thumbRange / scrollableRange
-		if thumbStart < 0 {
-			thumbStart = 0
-		}
-		if thumbStart+thumbHeight > visibleLines {
-			thumbStart = visibleLines - thumbHeight
-		}
+		thumbStart = clamp(offset*thumbRange/scrollableRange, 0, height-thumbHeight)
 	}
 
-	activeThumbStyle := lipgloss.NewStyle().Foreground(ui.ColorCyan).Bold(true)
-	inactiveThumbStyle := ui.SubtleStyle
-	trackStyle := lipgloss.NewStyle().Foreground(ui.ColorBorder)
+	activeThumbStyle := ui.ScrollbarThumbActiveStyle
+	inactiveThumbStyle := ui.ScrollbarThumbInactiveStyle
+	trackStyle := ui.ScrollbarTrackStyle
 
-	outLines := make([]string, visibleLines)
-	for i := 0; i < visibleLines; i++ {
+	outLines := make([]string, height)
+	for i := 0; i < height; i++ {
 		line := ""
-		if i < len(lines) {
-			line = lines[i]
+		if i < len(visibleLines) {
+			line = visibleLines[i]
 		}
 		w := lipgloss.Width(line)
-		if w < maxWidth {
-			line += strings.Repeat(" ", maxWidth-w)
+		if contentWidth > 0 && w > contentWidth {
+			line = ansi.Truncate(line, contentWidth, "…")
+			w = lipgloss.Width(line)
+		}
+		if w < contentWidth {
+			line += strings.Repeat(" ", contentWidth-w)
 		}
 
 		var glyph string
@@ -1426,4 +1600,23 @@ func renderViewportWithScrollbar(vp viewport.Model, active bool) string {
 	}
 
 	return strings.Join(outLines, "\n")
+}
+
+func renderViewportWithScrollbar(vp viewport.Model, active bool) string {
+	view := vp.View()
+	totalLines := vp.TotalLineCount()
+	visibleLines := vp.Height()
+	yOffset := vp.YOffset()
+
+	if visibleLines <= 0 || totalLines <= visibleLines {
+		return view
+	}
+
+	lines := strings.Split(view, "\n")
+	maxWidth := vp.Width()
+	if maxWidth < 1 {
+		maxWidth = 1
+	}
+
+	return renderScrollbarLines(lines, yOffset, visibleLines, totalLines, maxWidth, active)
 }

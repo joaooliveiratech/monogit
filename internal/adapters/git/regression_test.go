@@ -64,3 +64,28 @@ func TestGetStatusFilesKeepsRenamedTarget(t *testing.T) {
 		t.Errorf("second entry = %q, want %q", files[1].Name, "c.txt")
 	}
 }
+
+func TestParseRepositorySnapshotStatusConsumesRenameOrigPath(t *testing.T) {
+	// In porcelain=v2 -z, '2 ' rename records are followed by an extra NUL-terminated <origPath>.
+	raw := strings.Join([]string{
+		"# branch.head main",
+		"2 R. N... 100644 100644 100644 aaa bbb R100 new.go",
+		"? fake-untracked-orig.go",
+		"1 .M N... 100644 100644 100644 aaa bbb real.go",
+		"",
+	}, "\x00")
+
+	snap, err := parseRepositorySnapshotStatus(raw)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if snap.Branch != "main" {
+		t.Errorf("branch = %q, want main", snap.Branch)
+	}
+	if snap.UntrackedCount != 0 {
+		t.Errorf("untrackedCount = %d, want 0 (origPath was misparsed)", snap.UntrackedCount)
+	}
+	if snap.ModifiedCount != 2 {
+		t.Errorf("modifiedCount = %d, want 2", snap.ModifiedCount)
+	}
+}

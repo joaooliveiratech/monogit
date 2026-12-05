@@ -24,16 +24,19 @@ const (
 	tagProbeTimeout = 5 * time.Second
 
 	maxOutputBytes       = 10 * 1024 * 1024
+	maxUntrackedDiffSize = 1 * 1024 * 1024
+	maxRepoPathCacheSize = 1024
 	staleBranchThreshold = 30 * 24 * time.Hour
 )
 
 var (
 	gitSemMu                  sync.RWMutex
 	globalGitSemaphore        = make(chan struct{}, 10)
-	globalNetworkGitSemaphore = make(chan struct{}, 3)
+	globalNetworkGitSemaphore = make(chan struct{}, 4)
 )
 
-// SetConcurrency adjusts the maximum concurrent Git subprocesses.
+// SetConcurrency adjusts the maximum concurrent Git subprocesses and scales
+// the network concurrency limit proportionally within safe bounds.
 func SetConcurrency(concurrency int) {
 	if concurrency < 1 {
 		concurrency = 1
@@ -41,9 +44,17 @@ func SetConcurrency(concurrency int) {
 	if concurrency > 50 {
 		concurrency = 50
 	}
+	netConc := concurrency
+	if netConc < 3 {
+		netConc = 3
+	}
+	if netConc > 8 {
+		netConc = 8
+	}
 	gitSemMu.Lock()
 	defer gitSemMu.Unlock()
 	globalGitSemaphore = make(chan struct{}, concurrency)
+	globalNetworkGitSemaphore = make(chan struct{}, netConc)
 }
 
 type GitCLIAdapter struct {
@@ -168,6 +179,9 @@ func validateRepoPath(path string) error {
 	}
 
 	repoPathMu.Lock()
+	if len(repoPathCache) >= maxRepoPathCacheSize {
+		clear(repoPathCache)
+	}
 	repoPathCache[absPath] = now
 	repoPathMu.Unlock()
 	return nil
@@ -429,7 +443,7 @@ func (a *GitCLIAdapter) GetRepositorySnapshot(repoPath string, viewGraph bool, l
 }
 
 func (a *GitCLIAdapter) FetchAll(repoPath string) error {
-	_, err := a.runGit(repoPath, "fetch", "--all", "--prune")
+	_, err := a.runGit(repoPath, "-c", "fetch.parallel=0", "fetch", "--all", "--prune")
 	return err
 }
 
@@ -457,6 +471,70 @@ func (a *GitCLIAdapter) Commit(repoPath string, message string) (string, error) 
 	return a.runGit(repoPath, "commit", "-m", message)
 }
 
+func (a *GitCLIAdapter) CommitAmend(repoPath string, message string) (string, error) {
+	if err := validateCommitMessage(message); err != nil {
+		return "", fmt.Errorf("invalid commit message: %w", err)
+	}
+	return a.runGit(repoPath, "commit", "--amend", "-m", message)
+}
+
+func (a *GitCLIAdapter) GetLastCommitMessage(repoPath string) (string, error) {
+	out, err := a.runGit(repoPath, "log", "-1", "--format=%s")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+func (a *GitCLIAdapter) GetCommitShow(repoPath string, hash string) (string, error) {
+	if err := validateCommitHash(hash); err != nil {
+		return "", err
+	}
+	out, err := a.runGit(repoPath, "show", "--stat", "--patch", "--color=never", hash)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+func (a *GitCLIAdapter) ApplyPatch(repoPath string, patch string, cached bool, reverse bool) error {
+	if strings.TrimSpace(patch) == "" {
+		return fmt.Errorf("empty patch")
+	}
+	args := []string{"apply", "--recount", "--unidiff-zero"}
+	if cached {
+		args = append(args, "--cached")
+	}
+	if reverse {
+		args = append(args, "--reverse")
+	}
+
+	ctx, cancel := context.WithTimeout(a.ctx, gitTimeout)
+	defer cancel()
+
+	gitSemMu.RLock()
+	sem := globalGitSemaphore
+	gitSemMu.RUnlock()
+
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = repoPath
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never", "GIT_PAGER=cat", "PAGER=cat", "LC_ALL=C")
+	cmd.Stdin = strings.NewReader(patch)
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &limitedWriter{buf: &stderrBuf, max: maxOutputBytes}
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("apply patch: %s: %s", err, strings.TrimSpace(stderrBuf.String()))
+	}
+	return nil
+}
+
 func (a *GitCLIAdapter) CherryPick(repoPath string, hash string) (string, error) {
 	if err := validateCommitHash(hash); err != nil {
 		return "", err
@@ -480,8 +558,21 @@ func (a *GitCLIAdapter) GetStatusFiles(repoPath string) ([]domain.FileStatus, er
 		}
 	}
 	files := parseStatusFiles(out)
+	if len(files) == 0 {
+		return files, nil
+	}
 
-	numstatMap := a.getDiffNumstat(repoPath)
+	hasTracked := false
+	for i := range files {
+		if !files[i].Untracked {
+			hasTracked = true
+			break
+		}
+	}
+	var numstatMap map[string]numstatResult
+	if hasTracked {
+		numstatMap = a.getDiffNumstat(repoPath)
+	}
 	for i := range files {
 		if stat, ok := numstatMap[files[i].Name]; ok {
 			files[i].AddedLines = stat.added
@@ -502,7 +593,7 @@ type numstatResult struct {
 func (a *GitCLIAdapter) getDiffNumstat(repoPath string) map[string]numstatResult {
 	res := make(map[string]numstatResult)
 	out, err := a.runGit(repoPath, "diff", "HEAD", "--numstat")
-	if err != nil || strings.TrimSpace(out) == "" {
+	if err != nil {
 		outCached, _ := a.runGit(repoPath, "diff", "--cached", "--numstat")
 		outUnstaged, _ := a.runGit(repoPath, "diff", "--numstat")
 		parseNumstatLines(outCached, res)
@@ -569,7 +660,11 @@ func (a *GitCLIAdapter) countUntrackedLines(repoPath, name string) int {
 	if err != nil || len(content) == 0 {
 		return 0
 	}
-	return bytes.Count(content, []byte{'\n'}) + 1
+	count := bytes.Count(content, []byte{'\n'})
+	if content[len(content)-1] != '\n' {
+		count++
+	}
+	return count
 }
 
 func parseStatusFiles(out string) []domain.FileStatus {
@@ -611,6 +706,10 @@ func parseStatusFiles(out string) []domain.FileStatus {
 }
 
 func (a *GitCLIAdapter) GetDiff(repoPath string, f domain.FileStatus) (string, error) {
+	return a.GetDiffWithOptions(repoPath, f, false)
+}
+
+func (a *GitCLIAdapter) GetDiffWithOptions(repoPath string, f domain.FileStatus, ignoreWhitespace bool) (string, error) {
 	if f.Untracked {
 		if err := validateRelativePath(f.Name); err != nil {
 			return "", fmt.Errorf("security: %w", err)
@@ -629,23 +728,46 @@ func (a *GitCLIAdapter) GetDiff(repoPath string, f domain.FileStatus) (string, e
 		if !info.Mode().IsRegular() {
 			return "", fmt.Errorf("unsupported untracked file type: %q", f.Name)
 		}
+		if info.Size() > maxUntrackedDiffSize {
+			return fmt.Sprintf("Untracked file %s is too large to preview (%d KB)", f.Name, info.Size()/1024), nil
+		}
 
 		content, err := os.ReadFile(targetPath)
 		if err != nil {
 			return "", fmt.Errorf("read untracked file: %w", err)
 		}
+		probeLen := min(len(content), 8000)
+		if bytes.IndexByte(content[:probeLen], 0) >= 0 {
+			return fmt.Sprintf("Binary file %s (not shown)", f.Name), nil
+		}
 		return a.synthesizeNewFileDiff(f.Name, string(content)), nil
 	}
 
+	if err := validateRelativePath(f.Name); err != nil {
+		return "", fmt.Errorf("security: %w", err)
+	}
+
+	headArgs := []string{"diff", "HEAD", "--color=never"}
+	cachedArgs := []string{"diff", "--cached", "--color=never"}
+	unstagedArgs := []string{"diff", "--color=never"}
+	if ignoreWhitespace {
+		headArgs = append(headArgs, "-w")
+		cachedArgs = append(cachedArgs, "-w")
+		unstagedArgs = append(unstagedArgs, "-w")
+	}
+	headArgs = append(headArgs, "--", f.Name)
+	cachedArgs = append(cachedArgs, "--", f.Name)
+	unstagedArgs = append(unstagedArgs, "--", f.Name)
+
 	// First attempt: git diff HEAD -- <path> (compares working tree + staged against HEAD)
-	outHead, errHead := a.runGit(repoPath, "diff", "HEAD", "--color=never", "--", f.Name)
+	outHead, errHead := a.runGit(repoPath, headArgs...)
 	if errHead == nil && strings.TrimSpace(outHead) != "" {
 		return strings.TrimSpace(outHead), nil
 	}
 
 	// Fallback for unborn branches (no commits yet) or separated staging
-	outCached, errCached := a.runGit(repoPath, "diff", "--cached", "--color=never", "--", f.Name)
-	outUnstaged, errUnstaged := a.runGit(repoPath, "diff", "--color=never", "--", f.Name)
+	outCached, errCached := a.runGit(repoPath, cachedArgs...)
+	outUnstaged, errUnstaged := a.runGit(repoPath, unstagedArgs...)
 
 	trimmedCached := strings.TrimSpace(outCached)
 	trimmedUnstaged := strings.TrimSpace(outUnstaged)
@@ -704,17 +826,30 @@ func (a *GitCLIAdapter) DiscardChanges(repoPath string, f domain.FileStatus) err
 		return os.RemoveAll(targetPath)
 	}
 	if f.Staged {
-		if _, err := a.runGit(repoPath, "restore", "--staged", "--worktree", "--", f.Name); err != nil {
+		if a.hasHeadCommit(repoPath) {
+			if _, err := a.runGit(repoPath, "restore", "--staged", "--worktree", "--", f.Name); err == nil {
+				return nil
+			}
+		}
+		// Fallback for newly staged files (absent from HEAD) or unborn HEAD repositories.
+		if err := a.UnstageFile(repoPath, f.Name); err != nil {
 			return err
 		}
-		return nil
+		if err := validateRelativePath(f.Name); err != nil {
+			return fmt.Errorf("security: %w", err)
+		}
+		targetPath := filepath.Join(repoPath, f.Name)
+		if err := validateResolvedParentContainment(repoPath, targetPath); err != nil {
+			return fmt.Errorf("security: %w", err)
+		}
+		return os.RemoveAll(targetPath)
 	}
 	_, err := a.runGit(repoPath, "restore", "--", f.Name)
 	return err
 }
 
 func (a *GitCLIAdapter) GetBranches(repoPath string) ([]domain.BranchInfo, error) {
-	out, err := a.runGit(repoPath, "branch", "-a")
+	out, err := a.runGit(repoPath, "branch", "-a", "--no-color")
 	if err != nil {
 		return nil, err
 	}
@@ -888,6 +1023,9 @@ func (a *GitCLIAdapter) CreateBranch(repoPath string, name string) error {
 }
 
 func (a *GitCLIAdapter) Stash(repoPath string, message string) (string, error) {
+	if strings.ContainsAny(message, "\x00") {
+		return "", fmt.Errorf("stash message contains NUL bytes")
+	}
 	return a.runGit(repoPath, "stash", "push", "-u", "-m", message)
 }
 
@@ -928,19 +1066,38 @@ func (a *GitCLIAdapter) GetStashes(repoPath string) ([]domain.StashInfo, error) 
 	return stashes, nil
 }
 
+func validateStashIndex(index int) error {
+	if index < 0 {
+		return fmt.Errorf("invalid stash index: %d", index)
+	}
+	return nil
+}
+
 func (a *GitCLIAdapter) ApplyStash(repoPath string, index int) (string, error) {
+	if err := validateStashIndex(index); err != nil {
+		return "", err
+	}
 	return a.runGit(repoPath, "stash", "apply", fmt.Sprintf("stash@{%d}", index))
 }
 
 func (a *GitCLIAdapter) DropStash(repoPath string, index int) (string, error) {
+	if err := validateStashIndex(index); err != nil {
+		return "", err
+	}
 	return a.runGit(repoPath, "stash", "drop", fmt.Sprintf("stash@{%d}", index))
 }
 
 func (a *GitCLIAdapter) PopStash(repoPath string, index int) (string, error) {
+	if err := validateStashIndex(index); err != nil {
+		return "", err
+	}
 	return a.runGit(repoPath, "stash", "pop", fmt.Sprintf("stash@{%d}", index))
 }
 
 func (a *GitCLIAdapter) GetStashFiles(repoPath string, index int) ([]string, error) {
+	if err := validateStashIndex(index); err != nil {
+		return nil, err
+	}
 	out, err := a.runGit(repoPath, "stash", "show", "--name-only", fmt.Sprintf("stash@{%d}", index))
 	if err != nil {
 		return nil, err
@@ -953,6 +1110,9 @@ func (a *GitCLIAdapter) GetStashFiles(repoPath string, index int) ([]string, err
 }
 
 func (a *GitCLIAdapter) GetStashFileDiff(repoPath string, index int, file string) (string, error) {
+	if err := validateStashIndex(index); err != nil {
+		return "", err
+	}
 	if err := validatePattern(file); err != nil {
 		return "", fmt.Errorf("security: %w", err)
 	}
@@ -963,12 +1123,28 @@ func (a *GitCLIAdapter) GetStashFileDiff(repoPath string, index int, file string
 	return strings.TrimSpace(out), nil
 }
 
+func (a *GitCLIAdapter) hasHeadCommit(repoPath string) bool {
+	_, err := a.runGit(repoPath, "rev-parse", "--verify", "HEAD")
+	return err == nil
+}
+
 func (a *GitCLIAdapter) UnstageAll(repoPath string) error {
+	if !a.hasHeadCommit(repoPath) {
+		_, err := a.runGit(repoPath, "rm", "--cached", "-r", "--ignore-unmatch", "--", ".")
+		return err
+	}
 	_, err := a.runGit(repoPath, "reset", "HEAD", "--", ".")
 	return err
 }
 
 func (a *GitCLIAdapter) UnstageFile(repoPath string, fileName string) error {
+	if err := validateRelativePath(fileName); err != nil {
+		return fmt.Errorf("security: %w", err)
+	}
+	if !a.hasHeadCommit(repoPath) {
+		_, err := a.runGit(repoPath, "rm", "--cached", "--ignore-unmatch", "--", fileName)
+		return err
+	}
 	_, err := a.runGit(repoPath, "reset", "HEAD", "--", fileName)
 	return err
 }
@@ -995,8 +1171,8 @@ func (a *GitCLIAdapter) StageFiles(repoPath string, files []string) error {
 		return fmt.Errorf("no files selected")
 	}
 
-	args := make([]string, 0, len(files)+2)
-	args = append(args, "add", "--")
+	args := make([]string, 0, len(files)+3)
+	args = append(args, "--literal-pathspecs", "add", "--")
 	for _, file := range files {
 		if err := validatePattern(file); err != nil {
 			return fmt.Errorf("invalid file path: %w", err)
@@ -1090,10 +1266,18 @@ func (a *GitCLIAdapter) GetWorktreePath(repoPath string, branch string) (string,
 }
 
 func isNetworkCommand(args []string) bool {
-	if len(args) == 0 {
+	i := 0
+	for i < len(args) {
+		if args[i] == "-c" && i+1 < len(args) {
+			i += 2
+			continue
+		}
+		break
+	}
+	if i >= len(args) {
 		return false
 	}
-	switch args[0] {
+	switch args[i] {
 	case "fetch", "pull", "push", "ls-remote":
 		return true
 	}
@@ -1128,18 +1312,25 @@ func (a *GitCLIAdapter) runGitWithTimeout(dir string, timeout time.Duration, arg
 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "PAGER=cat", "LC_ALL=C")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never", "GIT_PAGER=cat", "PAGER=cat", "LC_ALL=C")
 
-	var buf bytes.Buffer
-	limitedBuf := &limitedWriter{buf: &buf, max: maxOutputBytes}
-	cmd.Stdout = limitedBuf
-	cmd.Stderr = limitedBuf
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &limitedWriter{buf: &stdoutBuf, max: maxOutputBytes}
+	cmd.Stderr = &limitedWriter{buf: &stderrBuf, max: maxOutputBytes}
 
 	err := cmd.Run()
 	if err != nil {
-		return buf.String(), fmt.Errorf("%s: %s", err, strings.TrimSpace(buf.String()))
+		errDetail := strings.TrimSpace(stderrBuf.String())
+		if errDetail == "" {
+			errDetail = strings.TrimSpace(stdoutBuf.String())
+		}
+		out := stdoutBuf.String()
+		if out == "" {
+			out = stderrBuf.String()
+		}
+		return out, fmt.Errorf("%s: %s", err, errDetail)
 	}
-	return buf.String(), nil
+	return stdoutBuf.String(), nil
 }
 
 type limitedWriter struct {
@@ -1218,6 +1409,9 @@ func (a *GitCLIAdapter) ListConflictingFiles(repoPath string) ([]domain.Conflict
 var compactDiffRe = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@ (.*)$`)
 
 func (a *GitCLIAdapter) GetCompactDiff(repoPath string, f domain.FileStatus) ([]domain.CompactChange, error) {
+	if err := validateRelativePath(f.Name); err != nil {
+		return nil, fmt.Errorf("security: %w", err)
+	}
 	out, err := a.runGit(repoPath, "diff", "--function-context", "--color=never", "--", f.Name)
 	if err != nil {
 		return nil, nil
@@ -1295,7 +1489,9 @@ func (a *GitCLIAdapter) OpenMergetool(repoPath string, tool string, file string)
 func parseRepositorySnapshotStatus(out string) (domain.RepositorySnapshot, error) {
 	var snapshot domain.RepositorySnapshot
 
-	for _, entry := range strings.Split(out, "\x00") {
+	entries := strings.Split(out, "\x00")
+	for i := 0; i < len(entries); i++ {
+		entry := entries[i]
 		if entry == "" {
 			continue
 		}
@@ -1323,16 +1519,21 @@ func parseRepositorySnapshotStatus(out string) (domain.RepositorySnapshot, error
 			snapshot.IsDirty = true
 		case strings.HasPrefix(entry, "1 "), strings.HasPrefix(entry, "2 "), strings.HasPrefix(entry, "u "):
 			snapshot.IsDirty = true
+			isRenameOrCopy := strings.HasPrefix(entry, "2 ")
 			if strings.HasPrefix(entry, "u ") {
 				snapshot.HasConflicts = true
 			}
 			fields := strings.Fields(entry)
-			if len(fields) < 2 {
-				continue
+			if len(fields) >= 2 {
+				xy := fields[1]
+				if len(xy) >= 2 && (xy[0] != '.' || xy[1] != '.') {
+					snapshot.ModifiedCount++
+				}
 			}
-			xy := fields[1]
-			if len(xy) >= 2 && (xy[0] != '.' || xy[1] != '.') {
-				snapshot.ModifiedCount++
+			if isRenameOrCopy && i+1 < len(entries) {
+				// In porcelain=v2 -z, rename/copy ('2 ') records are followed by
+				// an extra NUL-terminated <origPath> entry that must be consumed.
+				i++
 			}
 		}
 	}
@@ -1386,16 +1587,37 @@ func (a *GitCLIAdapter) HasUnpushedHeadTag(repoPath string) (bool, error) {
 	if len(tags) == 0 {
 		return false, nil
 	}
+
+	validRefs := make([]string, 0, len(tags))
 	for _, tag := range tags {
 		if err := validateBranchName(tag); err != nil {
 			continue
 		}
-		remoteRef := "refs/tags/" + tag
-		remoteOut, err := a.runGitWithTimeout(repoPath, tagProbeTimeout, "ls-remote", "--tags", "--refs", "origin", remoteRef)
-		if err != nil {
-			return false, err
+		validRefs = append(validRefs, "refs/tags/"+tag)
+	}
+	if len(validRefs) == 0 {
+		return false, nil
+	}
+
+	// Probe all HEAD tags in a single ls-remote roundtrip instead of one per tag.
+	args := make([]string, 0, 4+len(validRefs))
+	args = append(args, "ls-remote", "--tags", "--refs", "origin")
+	args = append(args, validRefs...)
+
+	remoteOut, err := a.runGitWithTimeout(repoPath, tagProbeTimeout, args...)
+	if err != nil {
+		return false, err
+	}
+
+	remoteRefs := make(map[string]struct{}, len(validRefs))
+	for _, line := range strings.Split(strings.TrimSpace(remoteOut), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 {
+			remoteRefs[fields[1]] = struct{}{}
 		}
-		if strings.TrimSpace(remoteOut) == "" {
+	}
+	for _, ref := range validRefs {
+		if _, exists := remoteRefs[ref]; !exists {
 			return true, nil
 		}
 	}

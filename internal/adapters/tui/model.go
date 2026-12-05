@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"charm.land/bubbles/v2/textinput"
@@ -24,7 +25,7 @@ const (
 	splashMinDuration   = 650 * time.Millisecond
 	maxTagsPerRepo      = 4
 	maxTagLabelWidth    = 14
-	searchSectionHeight = 2
+	searchSectionHeight = 4
 
 	commitCharLimit     = 200
 	commitInputWidth    = 50
@@ -101,6 +102,25 @@ type workspaceHealthStats struct {
 
 type Panel int
 
+type RepoSortMode int
+
+const (
+	SortByName RepoSortMode = iota
+	SortByStatus
+	SortByActivity
+)
+
+func (s RepoSortMode) String() string {
+	switch s {
+	case SortByStatus:
+		return "status"
+	case SortByActivity:
+		return "activity"
+	default:
+		return "name"
+	}
+}
+
 const (
 	RepoPanel Panel = iota
 	LogPanel
@@ -159,17 +179,26 @@ func (m *Model) clearDetailState(view DetailView) {
 	case DetailStashes:
 		m.stashFiles = nil
 		m.stashFileCursor = 0
+		m.stashFileScroll = 0
 		m.stashFilesFocus = false
+		m.stashScroll = 0
+	case DetailBranches:
+		m.branchScroll = 0
 	case DetailConflicts:
 		m.conflictFiles = nil
 		m.conflictCursor = 0
+		m.conflictScroll = 0
 	case DetailRebase:
 		m.rebaseItems = nil
 		m.rebaseCursor = 0
+		m.rebaseScroll = 0
 		m.rebaseFetching = false
 	case DetailDiff:
 		m.currentDiff = ""
 		m.parsedDiff = parsedDiff{}
+		m.diffCommitHash = ""
+		m.diffRenderedRaw = ""
+		m.diffRenderedLines = nil
 		m.compactDiff = false
 		m.compactChanges = nil
 	}
@@ -177,7 +206,7 @@ func (m *Model) clearDetailState(view DetailView) {
 
 // resetDetailState clears every detail view's state, whichever one is active.
 func (m *Model) resetDetailState() {
-	for _, view := range []DetailView{DetailFiles, DetailStashes, DetailConflicts, DetailRebase, DetailDiff} {
+	for _, view := range []DetailView{DetailFiles, DetailBranches, DetailStashes, DetailConflicts, DetailRebase, DetailDiff} {
 		m.clearDetailState(view)
 	}
 	m.detailView = DetailLog
@@ -313,15 +342,30 @@ type Model struct {
 	statusMsgID     int
 	inputAction     string
 
-	repos         []domain.Repository
-	rootPath      string
-	fetchInterval time.Duration
-	cursor        int
-	fetchingAll   bool
+	repos               []domain.Repository
+	rootPath            string
+	fetchInterval       time.Duration
+	fetchTickerStarted  bool
+	logAutoScrollBottom bool
+	sortMode             RepoSortMode
+	pendingEditorTarget  string
+	pendingHunkPatch     string
+	diffIgnoreWhitespace bool
+	diffSearchQuery      string
+	diffCommitHash       string
+	diffRenderedRaw      string
+	diffRenderedLines    []string
+	lastFocusRefresh     time.Time
+	bulkProgress         *atomic.Int64
+	bulkTotal            int
+	bulkOpLabel          string
+	cursor               int
+	fetchingAll          bool
 
 	tagFilter          []string
 	tagFilterActive    bool
 	tagModalCursor     int
+	tagModalScroll     int
 	tagModalSelections map[int]bool
 	availableTags      []string
 	tagEditorRepo      string
@@ -345,10 +389,13 @@ type Model struct {
 	fileSelections  map[int]bool
 	branches        []domain.BranchInfo
 	branchCursor    int
+	branchScroll    int
 	stashes         []domain.StashInfo
 	stashCursor     int
+	stashScroll     int
 	stashFiles      []string
 	stashFileCursor int
+	stashFileScroll int
 	stashFilesFocus bool
 	detailView      DetailView
 
@@ -362,6 +409,7 @@ type Model struct {
 
 	commitStep         CommitStep
 	commitMode         CommitMode
+	commitWizardCursor int
 	commitInput        textinput.Model
 	searchInput        textinput.Model
 	helpSearchInput    textinput.Model
@@ -370,6 +418,7 @@ type Model struct {
 	confirmModalAction string
 
 	pendingCommitMessage string
+	pendingCommitFiles   []string
 	pendingBranchName    string
 	pendingTagVersion    string
 	pendingTagMessage    string
@@ -379,30 +428,39 @@ type Model struct {
 
 	availableEditors []string
 	editorCursor     int
+	editorScroll     int
 	configCursor     int
+	configScroll     int
 
 	currentDiff      string
 	parsedDiff       parsedDiff
 	diffFetching     bool
 	splitDiff        bool
+	diffWrap         bool
+	diffHideFiles    bool
+	diffHScroll      int
+	diffHunkRows     []int
 	diffContentStale bool
 	detailLoading    bool
 	scanning         bool
 
 	conflictFiles   []domain.ConflictFile
 	conflictCursor  int
+	conflictScroll  int
 	compactDiff     bool
 	compactChanges  []domain.CompactChange
 	compactFetching bool
 
 	rebaseItems    []domain.RebaseItem
 	rebaseCursor   int
+	rebaseScroll   int
 	rebaseFetching bool
 
-	commandLogs      []CommandLogEntry
-	logViewport      viewport.Model
-	helpViewport     viewport.Model
-	commandLogCursor int
+	commandLogs        []CommandLogEntry
+	commandLogLineOffs []int
+	logViewport        viewport.Model
+	helpViewport       viewport.Model
+	commandLogCursor   int
 
 	selectionActive bool
 	selectionPanel  Panel
@@ -419,6 +477,7 @@ type Model struct {
 	// paletteInput and paletteCursor drive the ":" command palette.
 	paletteInput  textinput.Model
 	paletteCursor int
+	paletteScroll int
 
 	// pending is the motion currently being typed, such as the "3g" of "3gg".
 	pending pendingInput
@@ -495,6 +554,7 @@ func NewModel(rootPath string, fetchInterval time.Duration, gitUC domain.Reposit
 		showSplash:         true,
 		splashStartedAt:    time.Now(),
 		viewGraph:          true,
+		diffWrap:           true,
 		fileSelections:     make(map[int]bool),
 		tagModalSelections: make(map[int]bool),
 		scanning:           true,
@@ -508,6 +568,7 @@ func NewModel(rootPath string, fetchInterval time.Duration, gitUC domain.Reposit
 		detailCache:        make(map[string]repoDetailCacheEntry),
 		concurrency:        cfg.Concurrency,
 		unpushedTagCache:   make(map[string]unpushedTagCacheEntry),
+		bulkProgress:       &atomic.Int64{},
 	}
 
 	model.refreshAvailableTags()
@@ -523,8 +584,30 @@ func (m *Model) Init() tea.Cmd {
 	)
 }
 
+func (m *Model) hasActiveFilter() bool {
+	return m.statusFilter != FilterAll || (m.tagFilterActive && len(m.tagFilter) > 0) || m.searchFilterQuery() != ""
+}
+
+func (m *Model) isRepoStale(repoPath string) bool {
+	if repoPath == "" {
+		return false
+	}
+	r := m.selectedRepo()
+	return r == nil || r.Path != repoPath
+}
+
+func (m *Model) findRepoIndexByPath(path string) int {
+	if idx, ok := m.repoIndexByPath()[path]; ok {
+		return idx
+	}
+	return -1
+}
+
 func (m *Model) selectedRepo() *domain.Repository {
 	if len(m.repos) == 0 || m.cursor < 0 || m.cursor >= len(m.repos) {
+		return nil
+	}
+	if m.hasActiveFilter() && len(m.filteredRepos()) == 0 {
 		return nil
 	}
 	return &m.repos[m.cursor]
@@ -577,6 +660,23 @@ func (m Model) selectedFiles() []string {
 	return selected
 }
 
+func (m *Model) startBulkProgress(label string, total int) {
+	if m.bulkProgress == nil {
+		m.bulkProgress = &atomic.Int64{}
+	}
+	m.bulkProgress.Store(0)
+	m.bulkTotal = total
+	m.bulkOpLabel = label
+}
+
+func (m *Model) clearBulkProgress() {
+	if m.bulkProgress != nil {
+		m.bulkProgress.Store(0)
+	}
+	m.bulkTotal = 0
+	m.bulkOpLabel = ""
+}
+
 func (m Model) isBusy() bool {
 	if m.diffFetching || m.scanning {
 		return true
@@ -597,8 +697,10 @@ func (m *Model) cancelSpecialModes() {
 	m.confirmModalAction = ""
 	m.commitStep = StepAddOption
 	m.commitMode = CommitModeAll
+	m.commitWizardCursor = 0
 	m.statusMsg = ""
 	m.pendingCommitMessage = ""
+	m.pendingCommitFiles = nil
 	m.pendingBranchName = ""
 	m.pendingTagVersion = ""
 	m.pendingTagMessage = ""
@@ -621,8 +723,8 @@ func (m *Model) invalidateFilterCache() {
 }
 
 func (m *Model) filteredRepos() []domain.Repository {
-	// Build a cheap cache key from filter state.
-	cacheKey := fmt.Sprintf("%d:%s:\x00%s", m.statusFilter, m.searchFilterQuery(), strings.Join(m.tagFilter, "\x01"))
+	// Build a cheap cache key from filter & sort state.
+	cacheKey := fmt.Sprintf("%d:%d:%s:\x00%s", m.statusFilter, m.sortMode, m.searchFilterQuery(), strings.Join(m.tagFilter, "\x01"))
 	if m.tagFilterActive {
 		cacheKey = "active:" + cacheKey
 	}
@@ -688,9 +790,49 @@ func (m *Model) filteredRepos() []domain.Repository {
 		repos = filtered
 	}
 
+	if m.sortMode != SortByName && len(repos) > 1 {
+		sorted := slices.Clone(repos)
+		switch m.sortMode {
+		case SortByStatus:
+			slices.SortFunc(sorted, func(a, b domain.Repository) int {
+				sa, sb := repoUrgencyRank(a), repoUrgencyRank(b)
+				if sa != sb {
+					return sa - sb
+				}
+				return strings.Compare(a.Name, b.Name)
+			})
+		case SortByActivity:
+			slices.SortFunc(sorted, func(a, b domain.Repository) int {
+				if !a.LastFetch.Equal(b.LastFetch) {
+					if a.LastFetch.After(b.LastFetch) {
+						return -1
+					}
+					return 1
+				}
+				return strings.Compare(a.Name, b.Name)
+			})
+		}
+		repos = sorted
+	}
+
 	m.filteredReposCache = repos
 	m.filteredReposCacheKey = cacheKey
 	return repos
+}
+
+func repoUrgencyRank(r domain.Repository) int {
+	switch {
+	case r.HasConflicts:
+		return 0
+	case r.IsDirty:
+		return 1
+	case r.Behind > 0:
+		return 2
+	case r.Ahead > 0:
+		return 3
+	default:
+		return 4
+	}
 }
 
 // filteredPathSet indexes the repositories currently visible under the active
@@ -784,7 +926,8 @@ func (m *Model) syncCursorToFilter() {
 func (m *Model) clearCommandLogs() {
 	m.commandLogs = nil
 	m.commandLogCursor = 0
-	m.refreshLogViewport()
+	m.logAutoScrollBottom = false
+	m.refreshViewports()
 }
 
 func (m *Model) clearCachedRepoDetailState() {
@@ -829,17 +972,21 @@ func (m *Model) appendCommandLog(entry CommandLogEntry) {
 	if len(m.commandLogs) > maxCommandLogEntries {
 		m.commandLogs = append([]CommandLogEntry(nil), m.commandLogs[len(m.commandLogs)-maxCommandLogEntries:]...)
 	}
-	m.refreshLogViewport()
-	m.logViewport.GotoBottom()
+	m.logAutoScrollBottom = true
+	m.refreshViewports()
 }
 
 var (
-	credentialURLPattern = regexp.MustCompile(`(?i)(https?://)[^/@\s]+@`)
-	secretValuePattern   = regexp.MustCompile(`(?i)(access_token|token|password|passwd|authorization)(=|:)\S+`)
+	credentialURLPattern = regexp.MustCompile(`(?i)((?:https?|ssh|git)://)[^/@\s]+@`)
+	secretValuePattern   = regexp.MustCompile(`(?i)(access_token|api_key|apikey|token|password|passwd|secret|authorization)(=|:)\S+`)
+	authHeaderPattern    = regexp.MustCompile(`(?i)(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	patTokenPattern      = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,})\b`)
 )
 
 func redactSensitiveText(value string) string {
 	value = credentialURLPattern.ReplaceAllString(value, `${1}***@`)
+	value = authHeaderPattern.ReplaceAllString(value, `${1} [REDACTED]`)
+	value = patTokenPattern.ReplaceAllString(value, `[REDACTED_TOKEN]`)
 	return secretValuePattern.ReplaceAllString(value, `${1}${2}[REDACTED]`)
 }
 

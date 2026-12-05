@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/joaooliveiratech/monogit/internal/pkg/ui"
 )
@@ -81,21 +82,31 @@ func (m *Model) renderHeader() string {
 }
 
 func renderHeaderBetween(left, right string, totalWidth int) string {
+	if totalWidth <= 0 {
+		return ""
+	}
 	leftW := lipgloss.Width(left)
-	rightW := lipgloss.Width(right)
+	if leftW > totalWidth {
+		left = ansi.Truncate(left, totalWidth, "…")
+		return left
+	}
 	if right == "" {
 		return left
 	}
+	rightW := lipgloss.Width(right)
 	spaces := totalWidth - leftW - rightW
 	if spaces < 2 {
 		maxRightW := totalWidth - leftW - 2
 		if maxRightW > 6 {
-			right = truncateRunes(right, maxRightW)
+			right = ansi.Truncate(right, maxRightW, "…")
 			rightW = lipgloss.Width(right)
 			spaces = totalWidth - leftW - rightW
 		} else {
 			return left
 		}
+	}
+	if spaces < 0 {
+		spaces = 0
 	}
 	return left + strings.Repeat(" ", spaces) + right
 }
@@ -243,9 +254,10 @@ func (m *Model) renderFooter() string {
 	case m.activePanel == CommandLogPanel:
 		parts = []string{
 			m.fmtKey("jk", "scroll"),
+			m.fmtKey("E", "export"),
 			m.fmtKey(altKeys("v", "y"), "select/copy"),
-			m.fmtKey("ctrl+w 1", "repos"),
 			m.fmtKey("esc", "back"),
+			m.fmtKey("ctrl+w 1", "repos"),
 		}
 	case m.activePanel == CommitWizardPanel:
 		switch m.commitStep {
@@ -253,6 +265,9 @@ func (m *Model) renderFooter() string {
 			parts = []string{
 				m.fmtKey("a", "add all"),
 				m.fmtKey("v", "select files"),
+				m.fmtKey("m", "amend"),
+				m.fmtKey("↑↓", "nav"),
+				m.fmtKey("enter", "choose"),
 				m.fmtKey("esc", "cancel"),
 			}
 		case StepSelectFiles:
@@ -265,6 +280,7 @@ func (m *Model) renderFooter() string {
 		case StepMessage:
 			parts = []string{
 				m.fmtKey("enter", "commit"),
+				m.fmtKey("tab", "prefix"),
 				m.fmtKey("esc", "cancel"),
 			}
 		}
@@ -281,13 +297,13 @@ func (m *Model) renderFooter() string {
 		} else {
 			parts = []string{
 				m.fmtKey("jk", "nav"),
-				m.fmtKey("ctrl+d/u", "page"),
-				m.fmtKey(altKeys("v", "y"), "select/copy"),
 				m.fmtKey("space", "select"),
-				m.fmtKey("x", "discard"),
-				m.fmtKey(altKeys("a", "n"), "all | none"),
 				m.fmtKey("enter", "done"),
+				m.fmtKey("x", "discard"),
 				m.fmtKey(altKeys("tab", "ctrl+w 3"), "diff"),
+				m.fmtKey(altKeys("a", "n"), "all | none"),
+				m.fmtKey(altKeys("v", "y"), "select/copy"),
+				m.fmtKey("ctrl+d/u", "page"),
 			}
 		}
 	case m.showBranches():
@@ -322,16 +338,28 @@ func (m *Model) renderFooter() string {
 		if m.splitDiff {
 			viewLabel = "unified"
 		}
+		wrapLabel := "wrap"
+		if m.diffWrap {
+			wrapLabel = "nowrap"
+		}
+		zoomLabel := "zoom"
+		if m.diffHideFiles {
+			zoomLabel = "files"
+		}
 		parts = []string{
 			m.fmtKey("jk", "file"),
 			m.fmtKey("J/K", "hunk"),
-			m.fmtKey("ctrl+d/u", "scroll"),
-			m.fmtKey("v", viewLabel),
 			m.fmtKey("space", "stage"),
+			m.fmtKey("v", viewLabel),
+			m.fmtKey("esc", "close"),
 			m.fmtKey("x", "discard"),
 			m.fmtKey("e", "edit"),
-			m.fmtKey("y", "copy"),
-			m.fmtKey(altKeys("d", "esc"), "close"),
+			m.fmtKey("w", wrapLabel),
+			m.fmtKey("z", zoomLabel),
+			m.fmtKey("ctrl+d/u", "scroll"),
+		}
+		if !m.diffWrap {
+			parts = append(parts, m.fmtKey("h/l", "pan"))
 		}
 	case m.showConflicts():
 		parts = []string{
@@ -358,12 +386,12 @@ func (m *Model) renderFooter() string {
 			m.fmtKey("jk", "nav"),
 			m.fmtKey(altKeys("enter", "l"), "details"),
 			m.fmtKey("d", "diff"),
+			m.fmtKey(":", "commands"),
 			m.fmtKey("c", "commit"),
-			m.fmtKey("b", "branches"),
 			m.fmtKey("f", "fetch"),
+			m.fmtKey("b", "branches"),
 			m.fmtKey("p/u", "pull/push"),
 			m.fmtKey("}", "next dirty"),
-			m.fmtKey(":", "commands"),
 		}
 	default:
 		parts = []string{
@@ -432,6 +460,10 @@ func (m *Model) busyLabel() string {
 	if m.scanning {
 		return "Scanning…"
 	}
+	if m.bulkTotal > 0 && m.bulkOpLabel != "" && m.bulkProgress != nil {
+		done := min(int(m.bulkProgress.Load()), m.bulkTotal)
+		return fmt.Sprintf("%s %d/%d…", m.bulkOpLabel, done, m.bulkTotal)
+	}
 	if m.diffFetching || m.compactFetching {
 		return "Loading diff…"
 	}
@@ -464,20 +496,56 @@ func (m *Model) busyLabel() string {
 	return "Loading…"
 }
 
-func (m *Model) renderConfirmationModal() string {
-	content := ui.ValueStyle.Render(m.confirmModalTitle)
-	if m.confirmModalDetail != "" {
-		content += "\n\n" + ui.SubtleStyle.Render(m.confirmModalDetail)
+func (m *Model) isDestructiveConfirmAction() bool {
+	switch m.confirmModalAction {
+	case "discard", "drop_stash", "undo", "execute_rebase",
+		"delete_branch_local", "delete_branch_remote", "delete_branch_worktree",
+		"delete_branch_options", "delete_repo_tag":
+		return true
 	}
-	options := lipgloss.JoinHorizontal(lipgloss.Center,
+	return false
+}
+
+func (m *Model) isBulkConfirmAction() bool {
+	switch m.confirmModalAction {
+	case "pull_all", "push_all", "stash_all", "checkout_all":
+		return true
+	}
+	return false
+}
+
+func (m *Model) confirmModalAccent() color.Color {
+	if m.isDestructiveConfirmAction() {
+		return ui.ColorError
+	}
+	if m.isBulkConfirmAction() {
+		return ui.ColorWarning
+	}
+	return ui.ColorHighlight
+}
+
+func (m *Model) renderConfirmationModal() string {
+	wrapW := 56
+	if maxW := m.width - 12; maxW > 20 && maxW < wrapW {
+		wrapW = maxW
+	}
+
+	titleLines := wrapPlainText(m.confirmModalTitle, wrapW)
+	content := ui.ValueStyle.Bold(true).Render(strings.Join(titleLines, "\n"))
+	if m.confirmModalDetail != "" {
+		detailLines := wrapPlainText(m.confirmModalDetail, wrapW)
+		content += "\n\n" + ui.SubtleStyle.Render(strings.Join(detailLines, "\n"))
+	}
+
+	options := m.joinFooterKeys(
 		m.fmtKey("y", "Yes"),
-		"   ",
 		m.fmtKey("n", "No"),
 	)
 
-	if m.confirmModalAction == "delete_branch_options" {
+	switch m.confirmModalAction {
+	case "delete_branch_options":
 		var opts []string
-		if m.branchCursor < len(m.branches) {
+		if m.branchCursor >= 0 && m.branchCursor < len(m.branches) {
 			b := m.branches[m.branchCursor]
 			if b.IsLocal {
 				opts = append(opts, m.fmtKey("l", "Local"))
@@ -487,19 +555,26 @@ func (m *Model) renderConfirmationModal() string {
 			}
 		}
 		opts = append(opts, m.fmtKey("esc", "Cancel"))
+		options = m.joinFooterKeys(opts...)
+	case "delete_branch_worktree":
+		options = m.joinFooterKeys(
+			m.fmtKey("w", "Remove & Delete"),
+			m.fmtKey("esc", "Cancel"),
+		)
+	}
 
-		var finalOpts []string
-		for i, o := range opts {
-			finalOpts = append(finalOpts, o)
-			if i < len(opts)-1 {
-				finalOpts = append(finalOpts, "   ")
-			}
-		}
-		options = lipgloss.JoinHorizontal(lipgloss.Center, finalOpts...)
+	var heading string
+	switch {
+	case m.isDestructiveConfirmAction():
+		heading = lipgloss.NewStyle().Foreground(ui.ColorError).Bold(true).Render("⚠ Confirm Destructive Action")
+	case m.isBulkConfirmAction():
+		heading = lipgloss.NewStyle().Foreground(ui.ColorWarning).Bold(true).Render("⚡ Confirm Bulk Action")
+	default:
+		heading = ui.ModalTitleStyle.Render("Confirmation")
 	}
 
 	return lipgloss.JoinVertical(lipgloss.Center,
-		ui.PanelTitleStyle.Render(" Confirmation "),
+		heading,
 		"",
 		content,
 		"",
@@ -522,16 +597,54 @@ func (m *Model) renderInputModal() string {
 		title = " New Tag "
 	case "commit":
 		title = " Commit Message "
+	case "commit_amend":
+		title = " Amend Commit Message "
+	case "diff_search":
+		title = " Search Diff "
+	case "cherry_pick_hash":
+		title = " Cherry-Pick Commit "
+	case "revert_hash":
+		title = " Revert Commit "
+	case "checkout_all_branch":
+		title = " Bulk Checkout Branch "
+	case "config_edit_merge_tool":
+		title = " Merge Tool Command "
+	case "config_edit_scan_excludes":
+		title = " Scan Exclude Folders "
 	}
 
+	input := m.commitInput
+	inputW := commitInputWidth
+	if maxW := m.width - 14; maxW > 16 && maxW < inputW {
+		inputW = maxW
+	}
+	input.SetWidth(inputW)
+
+	subtitle := ui.SubtleStyle.Render(m.statusMsg)
+	lowerMsg := strings.ToLower(m.statusMsg)
+	if strings.Contains(lowerMsg, "invalid") || strings.Contains(lowerMsg, "cannot") || strings.Contains(lowerMsg, "already exists") || strings.Contains(lowerMsg, "error") {
+		subtitle = ui.ErrorStyle.Render("✗ " + m.statusMsg)
+	}
+
+	footerParts := []string{
+		m.fmtKey("enter", "confirm"),
+	}
+	if m.inputAction == "commit" || m.inputAction == "commit_amend" {
+		footerParts = append(footerParts, m.fmtKey("tab", "prefix"))
+	}
+	footerParts = append(footerParts,
+		m.fmtKey("ctrl+v", "paste"),
+		m.fmtKey("esc", "cancel"),
+	)
+
 	return lipgloss.JoinVertical(lipgloss.Center,
-		ui.PanelTitleStyle.Render(title),
+		ui.ModalTitleStyle.Render(title),
 		"",
-		m.statusMsg,
+		subtitle,
 		"",
-		ui.InputStyle.Render(m.commitInput.View()),
+		ui.InputStyle.Render(input.View()),
 		"",
-		m.fmtKey("enter", "next/confirm")+"   "+m.fmtKey("esc", "cancel"),
+		m.joinFooterKeys(footerParts...),
 	)
 }
 
@@ -563,23 +676,62 @@ func (m *Model) renderSearchSection(width int) string {
 }
 
 func (m *Model) renderEditorModal() string {
-	var lines []string
-	for i, editor := range m.availableEditors {
-		prefix := "  "
-		style := lipgloss.NewStyle().Foreground(ui.ColorFg)
-		if i == m.editorCursor {
-			prefix = ui.IconClean + " "
-			style = style.Background(ui.ColorHighlight).Foreground(ui.ColorBg).Bold(true)
-		}
-		lines = append(lines, prefix+style.Render(editor))
+	maxVisible := m.height - 12
+	if maxVisible < 4 {
+		maxVisible = 4
+	}
+	if maxVisible > 14 {
+		maxVisible = 14
 	}
 
+	m.editorScroll = keepCursorVisible(m.editorScroll, m.editorCursor, maxVisible, len(m.availableEditors))
+	end := min(m.editorScroll+maxVisible, len(m.availableEditors))
+	hasBar := len(m.availableEditors) > maxVisible
+
+	maxRowW := 38
+	for _, ed := range m.availableEditors {
+		if w := lipgloss.Width(ed) + 4; w > maxRowW {
+			maxRowW = w
+		}
+	}
+	if maxRowW > 60 {
+		maxRowW = 60
+	}
+
+	lines := make([]string, 0, end-m.editorScroll)
+	for i := m.editorScroll; i < end; i++ {
+		ed := truncateRunes(m.availableEditors[i], maxRowW-4)
+		if i == m.editorCursor {
+			row := lipgloss.NewStyle().
+				Background(ui.ColorHighlight).
+				Foreground(ui.ColorBg).
+				Bold(true).
+				Width(maxRowW).
+				Render("▶ " + ed)
+			lines = append(lines, row)
+		} else {
+			lines = append(lines, "  "+lipgloss.NewStyle().Foreground(ui.ColorFg).Render(ed))
+		}
+	}
+
+	var listBody string
+	if hasBar {
+		listBody = renderScrollbarLines(lines, m.editorScroll, maxVisible, len(m.availableEditors), maxRowW, true)
+	} else {
+		listBody = strings.Join(lines, "\n")
+	}
+
+	title := fmt.Sprintf(" Select Editor (%d) ", len(m.availableEditors))
 	return lipgloss.JoinVertical(lipgloss.Center,
-		ui.PanelTitleStyle.Render(" Select Editor "),
+		ui.ModalTitleStyle.Render(title),
 		"",
-		strings.Join(lines, "\n"),
+		listBody,
 		"",
-		m.fmtKey("↑↓", "navigate")+"   "+m.fmtKey("enter", "open")+"   "+m.fmtKey("esc", "cancel"),
+		m.joinFooterKeys(
+			m.fmtKey("↑↓", "navigate"),
+			m.fmtKey("enter", "open"),
+			m.fmtKey("esc", "cancel"),
+		),
 	)
 }
 
@@ -604,9 +756,10 @@ func truncateRunes(value string, max int) string {
 		return ellipsis
 	}
 	var b strings.Builder
+	b.Grow(len(value))
 	accumW := 0
 	for _, r := range value {
-		rw := lipgloss.Width(string(r))
+		rw := runeDisplayWidth(r)
 		if accumW+rw > limit {
 			break
 		}
@@ -692,7 +845,7 @@ func (m *Model) clampModalSize(widthOffset, minWidth, heightOffset, minHeight in
 
 func (m *Model) renderModalShell(title, body, footer string) string {
 	content := lipgloss.JoinVertical(lipgloss.Left,
-		ui.PanelTitleStyle.Render(" "+title+" "),
+		ui.ModalTitleStyle.Render(" "+title+" "),
 		"",
 		body,
 	)
@@ -700,7 +853,7 @@ func (m *Model) renderModalShell(title, body, footer string) string {
 		content = lipgloss.JoinVertical(lipgloss.Left,
 			content,
 			"",
-			ui.SubtleStyle.Render(footer),
+			ui.ModalFooterStyle.Render(footer),
 		)
 	}
 
@@ -763,7 +916,7 @@ func (m *Model) renderFilterModal(width, height int) string {
 				Background(ui.ColorHighlight).
 				Foreground(ui.ColorBg).
 				Bold(true).
-				Render("> " + fmt.Sprintf("%s  %-14s %3d", radio, cat.label, cat.count))
+				Render("▶ " + fmt.Sprintf("%s  %-14s %3d", radio, cat.label, cat.count))
 		}
 		lines = append(lines, row)
 	}
@@ -773,8 +926,11 @@ func (m *Model) renderFilterModal(width, height int) string {
 
 func (m *Model) renderTagFilterModal(width, height int) string {
 	contentWidth := width - 4
-	if contentWidth < 40 {
-		contentWidth = 40
+	if contentWidth < 36 {
+		contentWidth = 36
+	}
+	if contentWidth > 62 {
+		contentWidth = 62
 	}
 
 	if len(m.availableTags) == 0 {
@@ -785,39 +941,63 @@ func (m *Model) renderTagFilterModal(width, height int) string {
 		)
 	}
 
-	var lines []string
+	var header string
 	if m.tagFilterActive && len(m.tagFilter) > 0 {
 		activeStr := "Filtering:"
 		for _, t := range m.tagFilter {
 			activeStr += " " + m.renderTagBadge(t)
 		}
-		lines = append(lines, activeStr)
+		header = activeStr
 	} else {
-		lines = append(lines, ui.SubtleStyle.Render("Showing all tags"))
+		header = ui.SubtleStyle.Render(fmt.Sprintf("Showing all tags (%d available)", len(m.availableTags)))
 	}
-	lines = append(lines, "")
 
-	for i, tag := range m.availableTags {
+	maxVisible := height - 6
+	if maxVisible < 4 {
+		maxVisible = 4
+	}
+	if maxVisible > 16 {
+		maxVisible = 16
+	}
+
+	m.tagModalScroll = keepCursorVisible(m.tagModalScroll, m.tagModalCursor, maxVisible, len(m.availableTags))
+	end := min(m.tagModalScroll+maxVisible, len(m.availableTags))
+	hasBar := len(m.availableTags) > maxVisible
+
+	rowWidth := contentWidth
+	if hasBar {
+		rowWidth = contentWidth - 2
+	}
+
+	lines := make([]string, 0, end-m.tagModalScroll)
+	for i := m.tagModalScroll; i < end; i++ {
+		tag := m.availableTags[i]
 		checked := "○"
-		isActive := m.tagModalSelections[i]
-
-		if isActive {
+		if m.tagModalSelections[i] {
 			checked = "●"
 		}
 
-		row := "  " + checked + "  " + m.renderTagBadge(tag)
 		if i == m.tagModalCursor {
-			row = lipgloss.NewStyle().
+			row := lipgloss.NewStyle().
 				Background(ui.ColorHighlight).
 				Foreground(ui.ColorBg).
 				Bold(true).
-				Width(contentWidth).
-				Render("> " + checked + "  " + tag)
+				Width(rowWidth).
+				Render("▶ " + checked + "  " + truncateRunes(tag, max(rowWidth-6, 4)))
+			lines = append(lines, row)
+		} else {
+			lines = append(lines, "  "+checked+"  "+m.renderTagBadge(tag))
 		}
-		lines = append(lines, row)
 	}
 
-	return strings.Join(lines, "\n")
+	var listBody string
+	if hasBar {
+		listBody = renderScrollbarLines(lines, m.tagModalScroll, maxVisible, len(m.availableTags), rowWidth, true)
+	} else {
+		listBody = strings.Join(lines, "\n")
+	}
+
+	return lipgloss.JoinVertical(lipgloss.Left, header, "", listBody)
 }
 
 func (m *Model) renderRepoTagsSection(width int) string {
@@ -908,26 +1088,74 @@ func (m *Model) renderRepoTagsSection(width int) string {
 
 func (m *Model) renderCommitWizardModal() string {
 	var content string
+	var footer string
 	title := " Commit Wizard "
+	if r := m.selectedRepo(); r != nil {
+		title = fmt.Sprintf(" Commit · %s ", truncateRunes(r.Name, 36))
+	}
 
 	switch m.commitStep {
 	case StepAddOption:
-		content = "How would you like to prepare this commit?\n\n" +
-			m.fmtKey("a", "Add all files") + "\n" +
-			m.fmtKey("v", "Select files manually")
+		type wizardOption struct {
+			key   string
+			label string
+			desc  string
+		}
+		opts := []wizardOption{
+			{key: "a", label: "Add all files", desc: "stage everything and commit"},
+			{key: "v", label: "Select files manually", desc: "pick files in the right panel"},
+			{key: "m", label: "Amend last commit", desc: "rewrite HEAD commit message"},
+		}
+		rows := make([]string, 0, len(opts)+2)
+		rows = append(rows, ui.SubtleStyle.Render("How would you like to prepare this commit?"), "")
+		const rowW = 48
+		for i, opt := range opts {
+			text := fmt.Sprintf("[%s] %-22s  %s", opt.key, opt.label, opt.desc)
+			if i == m.commitWizardCursor {
+				rows = append(rows, lipgloss.NewStyle().
+					Background(ui.ColorHighlight).
+					Foreground(ui.ColorBg).
+					Bold(true).
+					Width(rowW).
+					Render("▶ "+truncateRunes(text, rowW-2)))
+			} else {
+				rows = append(rows, "  "+m.fmtKey(opt.key, fmt.Sprintf("%-22s", opt.label))+"  "+ui.SubtleStyle.Render(opt.desc))
+			}
+		}
+		content = strings.Join(rows, "\n")
+		footer = m.joinFooterKeys(
+			m.fmtKey("a", "all"),
+			m.fmtKey("v", "select"),
+			m.fmtKey("m", "amend"),
+			m.fmtKey("enter", "choose"),
+			m.fmtKey("esc", "cancel"),
+		)
 	case StepSelectFiles:
-		content = "Select files in the right panel. Git only changes when you confirm the commit.\n" +
-			m.fmtKey("space", "Toggle") + "  " +
-			m.fmtKey("enter", "Done") + "  " +
-			m.fmtKey("esc", "Cancel")
+		content = "Select files in the right panel. Git only changes when you confirm the commit."
+		footer = m.joinFooterKeys(
+			m.fmtKey("space", "toggle"),
+			m.fmtKey("enter", "done"),
+			m.fmtKey("esc", "cancel"),
+		)
 	case StepMessage:
-		content = "Commit message:\n\n" + ui.InputStyle.Render(m.commitInput.View())
+		inputW := min(commitInputWidth, max(m.width-14, 16))
+		inp := m.commitInput
+		inp.SetWidth(inputW)
+		content = "Commit message:\n\n" + ui.InputStyle.Render(inp.View())
+		footer = m.joinFooterKeys(
+			m.fmtKey("enter", "commit"),
+			m.fmtKey("tab", "prefix"),
+			m.fmtKey("ctrl+v", "paste"),
+			m.fmtKey("esc", "cancel"),
+		)
 	}
 
 	return lipgloss.JoinVertical(lipgloss.Center,
-		ui.PanelTitleStyle.Render(title),
+		ui.ModalTitleStyle.Render(title),
 		"",
 		content,
+		"",
+		ui.ModalFooterStyle.Render(footer),
 	)
 }
 
@@ -964,7 +1192,8 @@ func (m *Model) renderHelpOverlay() string {
 	}
 	countBadge := ui.SubtleStyle.Render(countStr)
 
-	m.helpSearchInput.SetWidth(26)
+	searchW := min(26, max(innerWidth-lipgloss.Width(countStr)-8, 10))
+	m.helpSearchInput.SetWidth(searchW)
 
 	searchRow := lipgloss.JoinHorizontal(lipgloss.Center,
 		ui.InputStyle.Render(m.helpSearchInput.View()),
@@ -1035,123 +1264,133 @@ type helpSection struct {
 	entries []helpEntry
 }
 
+var defaultHelpSections = []helpSection{
+	{
+		heading: "MOTIONS & PANELS",
+		entries: []helpEntry{
+			{key: "jk | ↑↓", action: "Move cursor"},
+			{key: "{n}jk", action: "Move by count, e.g. 5j"},
+			{key: "gg | G", action: "Jump first / last"},
+			{key: "ctrl+d/u", action: "Half-page scroll"},
+			{key: "} | {", action: "Next / prev needing attention"},
+			{key: "ctrl+o/i", action: "Jump back / forward"},
+			{key: ".", action: "Repeat last action"},
+			{key: "ctrl+w 1/2/3", action: "Focus panel 1/2/3"},
+			{key: "ctrl+w w | tab", action: "Cycle visible panels"},
+			{key: "hl | ←→", action: "Switch focus"},
+			{key: "< | >", action: "Resize left panel"},
+			{key: "v | y", action: "Visual select / copy"},
+			{key: "ctrl+v", action: "Paste from clipboard"},
+		},
+	},
+	{
+		heading: "COMMAND PALETTE",
+		entries: []helpEntry{
+			{key: ":", action: "Open the command palette"},
+			{key: "tab", action: "Complete highlighted command"},
+			{key: ":filter <s>", action: "Filter by status"},
+			{key: ":theme <name>", action: "Switch colour theme"},
+		},
+	},
+	{
+		heading: "REMOTE SYNC",
+		entries: []helpEntry{
+			{key: "enter | l", action: "Open details & log"},
+			{key: "f | F", action: "Fetch current / all"},
+			{key: "p | P", action: "Pull current / all"},
+			{key: "u | U", action: "Push current / all"},
+		},
+	},
+	{
+		heading: "SEARCH & TAGS",
+		entries: []helpEntry{
+			{key: "/", action: "Search repositories"},
+			{key: "ctrl+f", action: "Filter by status"},
+			{key: "ctrl+g", action: "Filter by tag"},
+			{key: "ctrl+t", action: "Assign / edit tags"},
+			{key: "t", action: "Create release tag"},
+		},
+	},
+	{
+		heading: "WORKSPACE & TOOLS",
+		entries: []helpEntry{
+			{key: "B", action: "Bulk checkout branch"},
+			{key: "Z", action: "Bulk stash dirty repos"},
+			{key: "e", action: "Open in editor"},
+			{key: "w", action: "Open in browser"},
+			{key: ",", action: "Configuration settings"},
+		},
+	},
+	{
+		heading: "COMMIT WIZARD",
+		entries: []helpEntry{
+			{key: "c", action: "Start commit wizard"},
+			{key: "a", action: "Stage all files"},
+			{key: "v", action: "Select files to stage"},
+			{key: "m", action: "Amend last commit"},
+			{key: "space", action: "Toggle file selection"},
+			{key: "n", action: "Deselect all files"},
+			{key: "x", action: "Discard file changes"},
+			{key: "z", action: "Undo last commit"},
+			{key: "ctrl+y", action: "Cherry-pick commit"},
+			{key: "ctrl+r", action: "Revert commit"},
+		},
+	},
+	{
+		heading: "BRANCHES & REBASE",
+		entries: []helpEntry{
+			{key: "b", action: "Open branch manager"},
+			{key: "enter", action: "Checkout branch"},
+			{key: "M", action: "Merge into HEAD"},
+			{key: "n | d", action: "Create / del branch"},
+			{key: "R", action: "Interactive rebase"},
+			{key: "p | s | f", action: "Rebase: pick/squash/fixup"},
+			{key: "r | d", action: "Rebase: reword/drop"},
+			{key: "J | K", action: "Reorder commit down/up"},
+		},
+	},
+	{
+		heading: "DIFFS & CONFLICTS",
+		entries: []helpEntry{
+			{key: "d | gd", action: "Full-screen diff viewer"},
+			{key: "v | tab", action: "Split / unified diff"},
+			{key: "w | W", action: "Wrap / ignore whitespace"},
+			{key: "z", action: "Zoom diff (hide files)"},
+			{key: "/ | n | N", action: "Search in diff (next/prev)"},
+			{key: "h | l", action: "Pan diff (unwrap)"},
+			{key: "J | K", action: "Next / prev hunk"},
+			{key: "s | space", action: "Stage hunk / stage file"},
+			{key: "e | o", action: "Open file in editor"},
+			{key: "q | esc", action: "Close diff viewer"},
+			{key: "i", action: "Inspect HEAD commit diff"},
+			{key: "C", action: "Toggle compact diff"},
+			{key: "m", action: "Resolve conflicts"},
+			{key: "gl", action: "Toggle commit graph"},
+		},
+	},
+	{
+		heading: "STASH MODE & LOGS",
+		entries: []helpEntry{
+			{key: "s | S", action: "Stash / open list"},
+			{key: "enter", action: "Inspect stash files"},
+			{key: "p", action: "Pop selected stash"},
+			{key: "a | d", action: "Apply / drop stash"},
+			{key: "o | E", action: "Command log / export"},
+		},
+	},
+	{
+		heading: "SELECTION & SYSTEM",
+		entries: []helpEntry{
+			{key: "? | ctrl+p", action: "Toggle shortcuts help"},
+			{key: "esc", action: "Back / cancel modal"},
+			{key: "y | n", action: "Confirm / cancel dialog"},
+			{key: "q | ctrl+c", action: "Quit MonoGit"},
+		},
+	},
+}
+
 func allHelpSections() []helpSection {
-	return []helpSection{
-		{
-			heading: "MOTIONS & PANELS",
-			entries: []helpEntry{
-				{key: "jk | ↑↓", action: "Move cursor"},
-				{key: "{n}jk", action: "Move by count, e.g. 5j"},
-				{key: "gg | G", action: "Jump first / last"},
-				{key: "ctrl+d/u", action: "Half-page scroll"},
-				{key: "} | {", action: "Next / prev needing attention"},
-				{key: "ctrl+o/i", action: "Jump back / forward"},
-				{key: ".", action: "Repeat last action"},
-				{key: "ctrl+w 1/2/3", action: "Focus panel 1/2/3"},
-				{key: "ctrl+w w | tab", action: "Cycle visible panels"},
-				{key: "hl | ←→", action: "Switch focus"},
-				{key: "< | >", action: "Resize left panel"},
-				{key: "v | y", action: "Visual select / copy"},
-				{key: "ctrl+v", action: "Paste from clipboard"},
-			},
-		},
-		{
-			heading: "COMMAND PALETTE",
-			entries: []helpEntry{
-				{key: ":", action: "Open the command palette"},
-				{key: "tab", action: "Complete highlighted command"},
-				{key: ":filter <s>", action: "Filter by status"},
-				{key: ":theme <name>", action: "Switch colour theme"},
-			},
-		},
-		{
-			heading: "REMOTE SYNC",
-			entries: []helpEntry{
-				{key: "enter | l", action: "Open details & log"},
-				{key: "f | F", action: "Fetch current / all"},
-				{key: "p | P", action: "Pull current / all"},
-				{key: "u | U", action: "Push current / all"},
-			},
-		},
-		{
-			heading: "SEARCH & TAGS",
-			entries: []helpEntry{
-				{key: "/", action: "Search repositories"},
-				{key: "ctrl+f", action: "Filter by status"},
-				{key: "ctrl+g", action: "Filter by tag"},
-				{key: "ctrl+t", action: "Assign / edit tags"},
-				{key: "t", action: "Create release tag"},
-			},
-		},
-		{
-			heading: "WORKSPACE & TOOLS",
-			entries: []helpEntry{
-				{key: "B", action: "Bulk checkout branch"},
-				{key: "Z", action: "Bulk stash dirty repos"},
-				{key: "e", action: "Open in editor"},
-				{key: "w", action: "Open in browser"},
-				{key: ",", action: "Configuration settings"},
-			},
-		},
-		{
-			heading: "COMMIT WIZARD",
-			entries: []helpEntry{
-				{key: "c", action: "Start commit wizard"},
-				{key: "a", action: "Stage all files"},
-				{key: "v", action: "Select files to stage"},
-				{key: "space", action: "Toggle file selection"},
-				{key: "n", action: "Deselect all files"},
-				{key: "x", action: "Discard file changes"},
-				{key: "z", action: "Undo last commit"},
-				{key: "ctrl+y", action: "Cherry-pick commit"},
-				{key: "ctrl+r", action: "Revert commit"},
-			},
-		},
-		{
-			heading: "BRANCHES & REBASE",
-			entries: []helpEntry{
-				{key: "b", action: "Open branch manager"},
-				{key: "enter", action: "Checkout branch"},
-				{key: "M", action: "Merge into HEAD"},
-				{key: "n | d", action: "Create / del branch"},
-				{key: "R", action: "Interactive rebase"},
-				{key: "p | s | f", action: "Rebase: pick/squash/fixup"},
-				{key: "r | d", action: "Rebase: reword/drop"},
-				{key: "J | K", action: "Reorder commit down/up"},
-			},
-		},
-		{
-			heading: "DIFFS & CONFLICTS",
-			entries: []helpEntry{
-				{key: "d", action: "Full-screen diff viewer"},
-				{key: "v | tab", action: "Split / unified diff"},
-				{key: "J | K", action: "Next / prev hunk"},
-				{key: "space", action: "Stage file in viewer"},
-				{key: "e | o", action: "Open file in editor"},
-				{key: "C", action: "Toggle compact diff"},
-				{key: "m", action: "Resolve conflicts"},
-				{key: "gl", action: "Toggle commit graph"},
-			},
-		},
-		{
-			heading: "STASH MODE & LOGS",
-			entries: []helpEntry{
-				{key: "s | S", action: "Stash / open list"},
-				{key: "p | enter", action: "Pop selected stash"},
-				{key: "a | d", action: "Apply / drop stash"},
-				{key: "o | E", action: "Command log / export"},
-			},
-		},
-		{
-			heading: "SELECTION & SYSTEM",
-			entries: []helpEntry{
-				{key: "? | ctrl+p", action: "Toggle shortcuts help"},
-				{key: "esc", action: "Back / cancel modal"},
-				{key: "y | n", action: "Confirm / cancel dialog"},
-				{key: "q | ctrl+c", action: "Quit MonoGit"},
-			},
-		},
-	}
+	return defaultHelpSections
 }
 
 func (m *Model) helpShortcutCounts(q string) (matched, total int) {

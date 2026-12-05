@@ -42,7 +42,7 @@ func DetectTerminal() TerminalKind {
 			return TerminalKitty
 		case strings.Contains(hint, "alacritty"):
 			return TerminalAlacritty
-		case strings.Contains(hint, "apple_terminal"), strings.Contains(hint, "terminal"):
+		case strings.Contains(hint, "apple_terminal"), (runtime.GOOS == "darwin" && hint == "terminal"):
 			return TerminalApple
 		}
 	}
@@ -97,7 +97,12 @@ func TerminalAt(path string) (*exec.Cmd, error) {
 		return nil, fmt.Errorf("empty terminal path")
 	}
 
-	if runtime.GOOS != "darwin" {
+	switch runtime.GOOS {
+	case "windows":
+		return exec.Command("wt.exe", "new-tab", "--startingDirectory", path), nil
+	case "darwin":
+		// handled below
+	default:
 		return linuxTerminalAt(path)
 	}
 
@@ -131,6 +136,19 @@ func linuxTerminalAt(path string) (*exec.Cmd, error) {
 		return nil, fmt.Errorf("invalid terminal command %q: %w", configured, err)
 	}
 
-	args := append(append([]string{}, spec.Args...), "--working-directory", path)
-	return exec.Command(spec.Name, args...), nil
+	args := append([]string{}, spec.Args...)
+	base := strings.ToLower(filepath.Base(spec.Name))
+	switch base {
+	case "gnome-terminal", "alacritty", "xfce4-terminal":
+		args = append(args, "--working-directory", path)
+	case "konsole":
+		args = append(args, "--workdir", path)
+	case "kitty":
+		args = append(args, "--directory", path)
+	case "wezterm":
+		args = append(args, "start", "--cwd", path)
+	}
+	cmd := exec.Command(spec.Name, args...)
+	cmd.Dir = path
+	return cmd, nil
 }

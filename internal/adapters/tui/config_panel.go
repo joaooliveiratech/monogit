@@ -9,6 +9,7 @@ import (
 )
 
 const (
+	configPanelRatioIdx     = 0
 	configMergeToolIdx      = 1
 	configScanExcludesIdx   = 2
 	configThemeIdx          = 3
@@ -30,7 +31,7 @@ func (m *Model) configOptions() []configOption {
 			icon:  "⇄",
 			name:  "Left Panel Width Ratio",
 			value: fmt.Sprintf("%d%%", int(m.leftPanelRatio*100)),
-			desc:  "Use '<' and '>' keys to adjust the panel width ratio",
+			desc:  "Use '←'/'→' or '<'/'>' keys to adjust the panel width ratio",
 		},
 		{
 			icon:  "⚙",
@@ -59,30 +60,39 @@ func (m *Model) configOptions() []configOption {
 	}
 }
 
-func (m *Model) renderConfigPanel(width int) string {
-	var sb strings.Builder
+func (m *Model) renderConfigPanel(width, height int) string {
 	contentWidth := width - 6
 	if contentWidth < 12 {
 		contentWidth = 12
 	}
 
-	// Header
 	sep := ui.ConfigSepStyle.Render(strings.Repeat("─", contentWidth))
-	sb.WriteString("\n  " + ui.LabelStyle.Render("⚡ Configuration") + "\n")
-	sb.WriteString("  " + sep + "\n\n")
+	header := lipgloss.JoinVertical(lipgloss.Left,
+		"",
+		"  "+ui.LabelStyle.Render("⚡ Configuration"),
+		"  "+sep,
+		"",
+	)
+	note := truncateRunes("↑↓ navigate  •  Enter edit/select  •  Esc close", contentWidth)
+	footer := lipgloss.JoinVertical(lipgloss.Left,
+		"  "+sep,
+		"  "+ui.SubtleStyle.Render(note),
+	)
 
 	options := m.configOptions()
+	var bodyLines []string
+	optionStartLines := make([]int, len(options))
+	optionEndLines := make([]int, len(options))
 
 	for i, opt := range options {
 		selected := i == m.configCursor
+		optionStartLines[i] = len(bodyLines)
 
-		// Cursor arrow
 		pointer := "   "
 		if selected {
 			pointer = lipgloss.NewStyle().Foreground(ui.ColorCyan).Bold(true).Render(" ▶ ")
 		}
 
-		// Icon + name
 		icon := opt.icon + " "
 		var nameStr string
 		if selected {
@@ -91,7 +101,6 @@ func (m *Model) renderConfigPanel(width int) string {
 			nameStr = ui.ConfigItemStyle.Render(icon + truncateRunes(opt.name, contentWidth-6))
 		}
 
-		// Value
 		value := opt.value
 		var valueStr string
 		if value == "" {
@@ -102,22 +111,36 @@ func (m *Model) renderConfigPanel(width int) string {
 			valueStr = ui.ConfigValueStyle.Foreground(ui.ColorHighlight).Render(truncateRunes(value, contentWidth-5))
 		}
 
-		sb.WriteString(pointer + nameStr + "\n")
-		sb.WriteString("     " + valueStr + "\n")
-
+		bodyLines = append(bodyLines, pointer+nameStr)
+		bodyLines = append(bodyLines, "     "+valueStr)
 		if selected {
 			desc := truncateRunes(opt.desc, contentWidth-5)
-			sb.WriteString("     " + ui.SubtleStyle.Italic(true).Render(desc) + "\n\n")
-		} else {
-			sb.WriteString("\n")
+			bodyLines = append(bodyLines, "     "+ui.SubtleStyle.Italic(true).Render(desc))
 		}
+		optionEndLines[i] = len(bodyLines) - 1
+		bodyLines = append(bodyLines, "")
 	}
 
-	sb.WriteString("  " + sep + "\n")
-	note := truncateRunes("↑↓ navigate  •  Enter edit/select  •  Esc close", contentWidth)
-	sb.WriteString("  " + ui.SubtleStyle.Render(note))
+	bodyHeight := height - lipgloss.Height(header) - lipgloss.Height(footer)
+	if bodyHeight <= 0 || len(bodyLines) <= bodyHeight {
+		m.configScroll = 0
+		return lipgloss.JoinVertical(lipgloss.Left, header, strings.Join(bodyLines, "\n"), footer)
+	}
 
-	return sb.String()
+	cursorIdx := clamp(m.configCursor, 0, len(options)-1)
+	if optionEndLines[cursorIdx] >= m.configScroll+bodyHeight {
+		m.configScroll = optionEndLines[cursorIdx] - bodyHeight + 1
+	}
+	if optionStartLines[cursorIdx] < m.configScroll {
+		m.configScroll = optionStartLines[cursorIdx]
+	}
+	m.configScroll = clamp(m.configScroll, 0, max(len(bodyLines)-bodyHeight, 0))
+
+	end := min(m.configScroll+bodyHeight, len(bodyLines))
+	visible := bodyLines[m.configScroll:end]
+	body := renderScrollbarLines(visible, m.configScroll, bodyHeight, len(bodyLines), width-5, m.activePanel == ConfigPanel)
+
+	return lipgloss.JoinVertical(lipgloss.Left, header, body, footer)
 }
 
 func onOff(enabled bool) string {

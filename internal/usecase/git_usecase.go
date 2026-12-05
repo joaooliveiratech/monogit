@@ -1,6 +1,9 @@
 package usecase
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/joaooliveiratech/monogit/internal/domain"
 )
 
@@ -69,6 +72,12 @@ func (uc *GitUseCase) CommitAll(path string, message string) (string, error) {
 }
 
 func (uc *GitUseCase) CommitSelected(path string, files []string, message string) (string, error) {
+	if len(files) == 0 {
+		return "", fmt.Errorf("no files selected")
+	}
+	if strings.TrimSpace(message) == "" {
+		return "", fmt.Errorf("commit message cannot be empty")
+	}
 	if err := uc.git.UnstageAll(path); err != nil {
 		return "", err
 	}
@@ -141,9 +150,8 @@ func (uc *GitUseCase) AddAll(path string) error {
 func (uc *GitUseCase) ToggleFile(path string, file domain.FileStatus) error {
 	if file.Staged {
 		return uc.git.UnstageFile(path, file.Name)
-	} else {
-		return uc.git.StageByPattern(path, file.Name)
 	}
+	return uc.git.StageFiles(path, []string{file.Name})
 }
 
 func (uc *GitUseCase) GetFiles(path string) ([]domain.FileStatus, error) {
@@ -238,4 +246,24 @@ func (uc *GitUseCase) ExecuteInteractiveRebase(path string, items []domain.Rebas
 
 func (uc *GitUseCase) HasUnpushedHeadTag(path string) (bool, error) {
 	return uc.git.HasUnpushedHeadTag(path)
+}
+
+func (uc *GitUseCase) CommitAmend(path string, message string) (string, error) {
+	return uc.git.CommitAmend(path, message)
+}
+
+func (uc *GitUseCase) GetLastCommitMessage(path string) (string, error) {
+	return uc.git.GetLastCommitMessage(path)
+}
+
+func (uc *GitUseCase) ApplyPatch(path string, patch string, cached bool, reverse bool) error {
+	return uc.git.ApplyPatch(path, patch, cached, reverse)
+}
+
+func (uc *GitUseCase) GetCommitShow(path string, hash string) (string, error) {
+	return uc.git.GetCommitShow(path, hash)
+}
+
+func (uc *GitUseCase) GetDiffWithOptions(path string, file domain.FileStatus, ignoreWhitespace bool) (string, error) {
+	return uc.git.GetDiffWithOptions(path, file, ignoreWhitespace)
 }

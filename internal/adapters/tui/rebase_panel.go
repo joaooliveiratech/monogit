@@ -9,8 +9,7 @@ import (
 	"github.com/joaooliveiratech/monogit/internal/pkg/ui"
 )
 
-func (m *Model) renderRebasePanel(width int) string {
-	var sb strings.Builder
+func (m *Model) renderRebasePanel(width, height int) string {
 	contentWidth := width - 6
 	if contentWidth < 12 {
 		contentWidth = 12
@@ -24,12 +23,39 @@ func (m *Model) renderRebasePanel(width int) string {
 		return ui.SubtleStyle.Render("   No commits available for interactive rebase.")
 	}
 
-	// Header
 	sep := ui.ConfigSepStyle.Render(strings.Repeat("─", contentWidth))
-	sb.WriteString("\n  " + ui.LabelStyle.Render("🔀 Interactive Rebase — Select actions for commits") + "\n")
-	sb.WriteString("  " + sep + "\n\n")
+	header := lipgloss.JoinVertical(lipgloss.Left,
+		"",
+		"  "+ui.LabelStyle.Render(fmt.Sprintf("🔀 Interactive Rebase (%d commits) — Select actions", len(m.rebaseItems))),
+		"  "+sep,
+		"",
+	)
+	footer := lipgloss.JoinVertical(lipgloss.Left,
+		"",
+		"  "+sep,
+		ui.SubtleStyle.Render("  Actions: (p)ick  •  (s)quash  •  (f)ixup  •  (r)eword  •  (d)rop"),
+		ui.SubtleStyle.Render("  Move: (J)/(K) or (Shift+↓/↑) reorder  •  (Enter) Run Rebase  •  (Esc) Cancel"),
+	)
 
-	for i, item := range m.rebaseItems {
+	listHeight := height - lipgloss.Height(header) - lipgloss.Height(footer)
+	if listHeight <= 0 {
+		listHeight = len(m.rebaseItems)
+	}
+
+	m.rebaseScroll = keepCursorVisible(m.rebaseScroll, m.rebaseCursor, listHeight, len(m.rebaseItems))
+	hasBar := len(m.rebaseItems) > listHeight
+	rowWidth := contentWidth
+	if hasBar {
+		rowWidth = width - 5
+	}
+	if rowWidth < 12 {
+		rowWidth = 12
+	}
+
+	end := min(m.rebaseScroll+listHeight, len(m.rebaseItems))
+	lines := make([]string, 0, end-m.rebaseScroll)
+	for i := m.rebaseScroll; i < end; i++ {
+		item := m.rebaseItems[i]
 		selected := i == m.rebaseCursor
 
 		pointer := "   "
@@ -37,7 +63,6 @@ func (m *Model) renderRebasePanel(width int) string {
 			pointer = lipgloss.NewStyle().Foreground(ui.ColorCyan).Bold(true).Render(" ▶ ")
 		}
 
-		// Action badge
 		var badge string
 		switch item.Action {
 		case "pick":
@@ -59,7 +84,7 @@ func (m *Model) renderRebasePanel(width int) string {
 			hashStr = ui.BranchStyle.Bold(true).Render(item.Hash)
 		}
 
-		msgLen := contentWidth - lipgloss.Width(pointer) - lipgloss.Width(badge) - lipgloss.Width(hashStr) - 6
+		msgLen := rowWidth - lipgloss.Width(pointer) - lipgloss.Width(badge) - lipgloss.Width(hashStr) - 6
 		if msgLen < 5 {
 			msgLen = 5
 		}
@@ -71,13 +96,15 @@ func (m *Model) renderRebasePanel(width int) string {
 		}
 
 		line := fmt.Sprintf("%s%s  %s  %s", pointer, badge, hashStr, msgStr)
-		sb.WriteString(line + "\n")
+		lines = append(lines, line)
 	}
 
-	sb.WriteString("\n  " + sep + "\n")
-	actionsHelp := ui.SubtleStyle.Render("  Actions: (p)ick  •  (s)quash  •  (f)ixup  •  (r)eword  •  (d)rop")
-	reorderHelp := ui.SubtleStyle.Render("  Move: (J)/(K) or (Shift+↓/↑) reorder  •  (Enter) Run Rebase  •  (Esc) Cancel")
-	sb.WriteString(actionsHelp + "\n" + reorderHelp + "\n")
+	var listBody string
+	if hasBar {
+		listBody = renderScrollbarLines(lines, m.rebaseScroll, listHeight, len(m.rebaseItems), rowWidth, m.activePanel == RebasePanel)
+	} else {
+		listBody = strings.Join(lines, "\n")
+	}
 
-	return sb.String()
+	return lipgloss.JoinVertical(lipgloss.Left, header, listBody, footer)
 }

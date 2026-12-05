@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"fmt"
 	"image/color"
+	"strconv"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -64,26 +66,46 @@ var (
 	ErrorStyle   lipgloss.Style
 	SuccessStyle lipgloss.Style
 	WarningStyle lipgloss.Style
-	SubtleStyle  lipgloss.Style
-	SpinnerStyle lipgloss.Style
-	ValueStyle   lipgloss.Style
-	InputStyle   lipgloss.Style
+	SubtleStyle    lipgloss.Style
+	SpinnerStyle   lipgloss.Style
+	ValueStyle     lipgloss.Style
+	ValueBoldStyle lipgloss.Style
+	InputStyle     lipgloss.Style
 )
 
 var (
-	GraphColors     []color.Color
-	GraphCharStyles []lipgloss.Style
+	GraphColors         []color.Color
+	GraphCharStyles     []lipgloss.Style
+	GraphCharBoldStyles []lipgloss.Style
 )
 
 var (
-	DiffAddStyle    lipgloss.Style
-	DiffDelStyle    lipgloss.Style
-	DiffHunkStyle   lipgloss.Style
-	DiffAddBgStyle  lipgloss.Style
-	DiffDelBgStyle  lipgloss.Style
-	DiffBarAddStyle lipgloss.Style
-	DiffBarDelStyle lipgloss.Style
-	DiffGutterStyle lipgloss.Style
+	BadgeWarningStyle           lipgloss.Style
+	BadgeAmberStyle             lipgloss.Style
+	BadgeOrangeStyle            lipgloss.Style
+	BadgeCyanStyle              lipgloss.Style
+	ScrollbarThumbActiveStyle   lipgloss.Style
+	ScrollbarThumbInactiveStyle lipgloss.Style
+	ScrollbarTrackStyle         lipgloss.Style
+)
+
+var (
+	DiffAddStyle         lipgloss.Style
+	DiffDelStyle         lipgloss.Style
+	DiffHunkStyle        lipgloss.Style
+	DiffHunkRangeStyle   lipgloss.Style
+	DiffHunkContextStyle lipgloss.Style
+	DiffAddBgStyle       lipgloss.Style
+	DiffDelBgStyle       lipgloss.Style
+	DiffAddEmphasisStyle lipgloss.Style
+	DiffDelEmphasisStyle lipgloss.Style
+	DiffEmptyBgStyle     lipgloss.Style
+	DiffBarAddStyle      lipgloss.Style
+	DiffBarDelStyle      lipgloss.Style
+	DiffGutterStyle      lipgloss.Style
+	DiffGutterAddStyle   lipgloss.Style
+	DiffGutterDelStyle   lipgloss.Style
+	DiffWrapIndicator    lipgloss.Style
 )
 
 // Modal styles
@@ -182,7 +204,7 @@ var Themes = []Theme{
 		Success:   "#a3be8c",
 		Error:     "#bf616a",
 		Warning:   "#ebcb8b",
-		Subtle:    "#4c566a",
+		Subtle:    "#7b88a1",
 		Border:    "#434c5e",
 		Cyan:      "#8fbcbb",
 		Orange:    "#d08770",
@@ -293,9 +315,20 @@ func ApplyTheme(name string) {
 	}
 
 	GraphCharStyles = make([]lipgloss.Style, len(GraphColors))
+	GraphCharBoldStyles = make([]lipgloss.Style, len(GraphColors))
 	for i, c := range GraphColors {
 		GraphCharStyles[i] = lipgloss.NewStyle().Foreground(c)
+		GraphCharBoldStyles[i] = lipgloss.NewStyle().Foreground(c).Bold(true)
 	}
+
+	BadgeWarningStyle = lipgloss.NewStyle().Foreground(ColorWarning).Bold(true)
+	BadgeAmberStyle = lipgloss.NewStyle().Foreground(ColorAmber).Bold(true)
+	BadgeOrangeStyle = lipgloss.NewStyle().Foreground(ColorOrange).Bold(true)
+	BadgeCyanStyle = lipgloss.NewStyle().Foreground(ColorCyan).Bold(true)
+
+	ScrollbarThumbActiveStyle = lipgloss.NewStyle().Foreground(ColorCyan).Bold(true)
+	ScrollbarThumbInactiveStyle = lipgloss.NewStyle().Foreground(ColorSubtle)
+	ScrollbarTrackStyle = lipgloss.NewStyle().Foreground(ColorBorder)
 
 	LeftPanelStyle = lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -404,19 +437,40 @@ func ApplyTheme(name string) {
 	ValueStyle = lipgloss.NewStyle().
 		Foreground(ColorFg)
 
+	ValueBoldStyle = lipgloss.NewStyle().
+		Foreground(ColorFg).
+		Bold(true)
+
 	InputStyle = lipgloss.NewStyle().
 		Border(lipgloss.NormalBorder()).
 		BorderForeground(ColorHighlight).
 		Padding(0, 1)
 
+	diffHunkBg := lipgloss.Color(blendHex(selected.Bg, selected.Border, 0.45))
+	diffEmptyBg := lipgloss.Color(blendHex(selected.Bg, "#000000", 0.12))
+	diffGutterAddBg := lipgloss.Color(blendHex(selected.Bg, selected.Success, 0.14))
+	diffGutterDelBg := lipgloss.Color(blendHex(selected.Bg, selected.Error, 0.14))
+	diffAddBg := lipgloss.Color(blendHex(selected.Bg, selected.Success, 0.18))
+	diffDelBg := lipgloss.Color(blendHex(selected.Bg, selected.Error, 0.18))
+	diffAddEmphBg := lipgloss.Color(blendHex(selected.Bg, selected.Success, 0.34))
+	diffDelEmphBg := lipgloss.Color(blendHex(selected.Bg, selected.Error, 0.34))
+
 	DiffAddStyle = lipgloss.NewStyle().Foreground(ColorSuccess)
 	DiffDelStyle = lipgloss.NewStyle().Foreground(ColorError)
 	DiffHunkStyle = lipgloss.NewStyle().Foreground(ColorHighlight).Bold(true)
+	DiffHunkRangeStyle = lipgloss.NewStyle().Foreground(ColorCyan).Background(diffHunkBg).Bold(true)
+	DiffHunkContextStyle = lipgloss.NewStyle().Foreground(ColorSubtle).Background(diffHunkBg)
 	DiffGutterStyle = lipgloss.NewStyle().Foreground(ColorSubtle)
+	DiffGutterAddStyle = lipgloss.NewStyle().Foreground(ColorSuccess).Background(diffGutterAddBg)
+	DiffGutterDelStyle = lipgloss.NewStyle().Foreground(ColorError).Background(diffGutterDelBg)
 	DiffBarAddStyle = lipgloss.NewStyle().Foreground(ColorSuccess).Bold(true)
 	DiffBarDelStyle = lipgloss.NewStyle().Foreground(ColorError).Bold(true)
-	DiffAddBgStyle = lipgloss.NewStyle().Foreground(ColorSuccess).Background(lipgloss.Color("#1a2b22"))
-	DiffDelBgStyle = lipgloss.NewStyle().Foreground(ColorError).Background(lipgloss.Color("#2e1820"))
+	DiffAddBgStyle = lipgloss.NewStyle().Foreground(ColorFg).Background(diffAddBg)
+	DiffDelBgStyle = lipgloss.NewStyle().Foreground(ColorFg).Background(diffDelBg)
+	DiffAddEmphasisStyle = lipgloss.NewStyle().Foreground(ColorFg).Background(diffAddEmphBg).Bold(true)
+	DiffDelEmphasisStyle = lipgloss.NewStyle().Foreground(ColorFg).Background(diffDelEmphBg).Bold(true)
+	DiffEmptyBgStyle = lipgloss.NewStyle().Foreground(ColorBorder).Background(diffEmptyBg)
+	DiffWrapIndicator = lipgloss.NewStyle().Foreground(ColorSubtle)
 
 	// Modal styles
 	ModalTitleStyle = lipgloss.NewStyle().
@@ -440,4 +494,35 @@ func ApplyTheme(name string) {
 
 	ConfigSepStyle = lipgloss.NewStyle().
 		Foreground(ColorBorder)
+}
+
+func parseHexRGB(hex string) (int, int, int, bool) {
+	hex = strings.TrimPrefix(strings.TrimSpace(hex), "#")
+	if len(hex) != 6 {
+		return 0, 0, 0, false
+	}
+	v, err := strconv.ParseUint(hex, 16, 32)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	return int((v >> 16) & 0xff), int((v >> 8) & 0xff), int(v & 0xff), true
+}
+
+func blendHex(baseHex, tintHex string, alpha float64) string {
+	br, bg, bb, ok1 := parseHexRGB(baseHex)
+	tr, tg, tb, ok2 := parseHexRGB(tintHex)
+	if !ok1 || !ok2 {
+		return baseHex
+	}
+	mix := func(a, b int) int {
+		v := int(float64(a)*(1.0-alpha) + float64(b)*alpha + 0.5)
+		if v < 0 {
+			return 0
+		}
+		if v > 255 {
+			return 255
+		}
+		return v
+	}
+	return fmt.Sprintf("#%02x%02x%02x", mix(br, tr), mix(bg, tg), mix(bb, tb))
 }

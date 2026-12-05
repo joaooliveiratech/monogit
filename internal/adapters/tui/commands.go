@@ -1,14 +1,16 @@
 package tui
 
 import (
+	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -20,8 +22,19 @@ import (
 	"github.com/joaooliveiratech/monogit/internal/pkg/scanner"
 )
 
+func cloneRepoTags(src map[string][]string) map[string][]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string][]string, len(src))
+	for k, v := range src {
+		dst[k] = append([]string(nil), v...)
+	}
+	return dst
+}
+
 func (m Model) scanReposCmd(rootPath string) tea.Cmd {
-	repoTags := m.cfg.RepoTags
+	repoTags := cloneRepoTags(m.cfg.RepoTags)
 	scanExcludes := append([]string(nil), m.cfg.ScanExcludes...)
 	return func() tea.Msg {
 		repos, err := scanner.ScanForRepos(rootPath, repoTags, scanExcludes)
@@ -33,7 +46,7 @@ func (m Model) scanReposCmd(rootPath string) tea.Cmd {
 }
 
 func (m Model) loadStartupReposCmd(rootPath string) tea.Cmd {
-	repoTags := m.cfg.RepoTags
+	repoTags := cloneRepoTags(m.cfg.RepoTags)
 	return func() tea.Msg {
 		repos, err := config.LoadStartupRepos(rootPath, repoTags)
 		if err != nil || len(repos) == 0 {
@@ -143,46 +156,125 @@ func (m Model) fetchRepoCmd(index int, path string) tea.Cmd {
 	}
 }
 
-func (m Model) fetchAllCmd() tea.Cmd {
-	return func() tea.Msg {
-		var wg sync.WaitGroup
-		conc := m.concurrency * 2
-		if conc < 1 {
-			conc = 10
+// runBulkRepoOp executes a repository operation across repos using a bounded
+// worker pool, preserving original index order and respecting context cancellation.
+func runBulkRepoOp[T any](
+	ctx context.Context,
+	repos []domain.Repository,
+	concurrency int,
+	skipFn func(idx int, r domain.Repository) (T, bool),
+	workFn func(idx int, r domain.Repository) T,
+	canceledFn func(idx int, r domain.Repository, err error) T,
+) []T {
+	return runBulkRepoOpWithProgress(ctx, repos, concurrency, nil, skipFn, workFn, canceledFn)
+}
+
+func runBulkRepoOpWithProgress[T any](
+	ctx context.Context,
+	repos []domain.Repository,
+	concurrency int,
+	progress *atomic.Int64,
+	skipFn func(idx int, r domain.Repository) (T, bool),
+	workFn func(idx int, r domain.Repository) T,
+	canceledFn func(idx int, r domain.Repository, err error) T,
+) []T {
+	results := make([]T, len(repos))
+	if len(repos) == 0 {
+		return results
+	}
+	if concurrency < 1 {
+		concurrency = 5
+	}
+
+	type job struct {
+		idx  int
+		repo domain.Repository
+	}
+
+	var jobs []job
+	for i, r := range repos {
+		if skipFn != nil {
+			if res, skipped := skipFn(i, r); skipped {
+				results[i] = res
+				if progress != nil {
+					progress.Add(1)
+				}
+				continue
+			}
 		}
-		sem := make(chan struct{}, conc)
-		var (
-			firstErr error
-			results  []fetchAllResult
-		)
-		var mu sync.Mutex
-		for i := range m.repos {
-			wg.Add(1)
-			go func(idx int, name, path string) {
-				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				err := m.gitUC.Fetch(path)
-				mu.Lock()
-				results = append(results, fetchAllResult{
+		jobs = append(jobs, job{idx: i, repo: r})
+	}
+	if len(jobs) == 0 {
+		return results
+	}
+
+	workers := min(concurrency, len(jobs))
+	jobCh := make(chan job, len(jobs))
+	for _, j := range jobs {
+		jobCh <- j
+	}
+	close(jobCh)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobCh {
+				if ctx != nil && ctx.Err() != nil {
+					if canceledFn != nil {
+						results[j.idx] = canceledFn(j.idx, j.repo, ctx.Err())
+					}
+					if progress != nil {
+						progress.Add(1)
+					}
+					continue
+				}
+				results[j.idx] = workFn(j.idx, j.repo)
+				if progress != nil {
+					progress.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return results
+}
+
+func (m Model) fetchAllCmd() tea.Cmd {
+	repos := append([]domain.Repository(nil), m.repos...)
+	conc := m.concurrency * 2
+	if conc < 1 {
+		conc = 10
+	}
+	ctx := m.cancelCtx
+	progress := m.bulkProgress
+	return func() tea.Msg {
+		results := runBulkRepoOpWithProgress(
+			ctx,
+			repos,
+			conc,
+			progress,
+			nil,
+			func(idx int, r domain.Repository) fetchAllResult {
+				err := m.gitUC.Fetch(r.Path)
+				return fetchAllResult{
 					Index:  idx,
-					Name:   name,
+					Name:   r.Name,
 					Output: "Fetched remote updates",
 					Err:    err,
-				})
-				if err != nil {
-					if firstErr == nil {
-						firstErr = err
-					}
 				}
-				mu.Unlock()
-			}(i, m.repos[i].Name, m.repos[i].Path)
-		}
-		wg.Wait()
-		if len(results) > 1 {
-			sort.Slice(results, func(i, j int) bool {
-				return results[i].Index < results[j].Index
-			})
+			},
+			func(idx int, r domain.Repository, err error) fetchAllResult {
+				return fetchAllResult{Index: idx, Name: r.Name, Err: err}
+			},
+		)
+		var firstErr error
+		for _, res := range results {
+			if res.Err != nil {
+				firstErr = res.Err
+				break
+			}
 		}
 		return fetchAllDoneMsg{results: results, err: firstErr}
 	}
@@ -196,202 +288,139 @@ func (m Model) pullRepoCmd(index int, path string) tea.Cmd {
 }
 
 func (m Model) pullAllCmd(repos []domain.Repository) tea.Cmd {
+	repoCopy := append([]domain.Repository(nil), repos...)
+	conc := m.concurrency
+	ctx := m.cancelCtx
+	progress := m.bulkProgress
 	return func() tea.Msg {
-		var (
-			wg      sync.WaitGroup
-			mu      sync.Mutex
-			results []PullResult
+		results := runBulkRepoOpWithProgress(
+			ctx,
+			repoCopy,
+			conc,
+			progress,
+			func(idx int, r domain.Repository) (PullResult, bool) {
+				if r.IsDirty {
+					return PullResult{
+						Index:  idx,
+						Name:   r.Name,
+						Output: "Skipped: repository has local changes (dirty)",
+					}, true
+				}
+				return PullResult{}, false
+			},
+			func(idx int, r domain.Repository) PullResult {
+				output, err := m.gitUC.Pull(r.Path)
+				return PullResult{Index: idx, Name: r.Name, Output: output, Err: err}
+			},
+			func(idx int, r domain.Repository, err error) PullResult {
+				return PullResult{Index: idx, Name: r.Name, Err: err}
+			},
 		)
-
-		conc := m.concurrency
-		if conc < 1 {
-			conc = 5
-		}
-		sem := make(chan struct{}, conc)
-		for i, r := range repos {
-			if r.IsDirty {
-				results = append(results, PullResult{
-					Index:  i,
-					Name:   r.Name,
-					Output: "Skipped: repository has local changes (dirty)",
-				})
-				continue
-			}
-			wg.Add(1)
-			go func(idx int, repo domain.Repository) {
-				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				output, err := m.gitUC.Pull(repo.Path)
-				mu.Lock()
-				results = append(results, PullResult{
-					Index:  idx,
-					Name:   repo.Name,
-					Output: output,
-					Err:    err,
-				})
-				mu.Unlock()
-			}(i, r)
-		}
-
-		wg.Wait()
-		if len(results) > 1 {
-			sort.Slice(results, func(i, j int) bool {
-				return results[i].Index < results[j].Index
-			})
-		}
 		return pullAllDoneMsg{results: results}
 	}
 }
 
 func (m Model) pushAllCmd(repos []domain.Repository) tea.Cmd {
+	repoCopy := append([]domain.Repository(nil), repos...)
+	conc := m.concurrency
+	ctx := m.cancelCtx
+	progress := m.bulkProgress
 	return func() tea.Msg {
-		var (
-			wg      sync.WaitGroup
-			mu      sync.Mutex
-			results []PushResult
+		results := runBulkRepoOpWithProgress(
+			ctx,
+			repoCopy,
+			conc,
+			progress,
+			func(idx int, r domain.Repository) (PushResult, bool) {
+				if r.Ahead <= 0 {
+					return PushResult{
+						Index:  idx,
+						Name:   r.Name,
+						Output: "Skipped: no commits ahead of upstream",
+					}, true
+				}
+				return PushResult{}, false
+			},
+			func(idx int, r domain.Repository) PushResult {
+				output, err := m.gitUC.Push(r.Path)
+				return PushResult{Index: idx, Name: r.Name, Output: output, Err: err}
+			},
+			func(idx int, r domain.Repository, err error) PushResult {
+				return PushResult{Index: idx, Name: r.Name, Err: err}
+			},
 		)
-
-		conc := m.concurrency
-		if conc < 1 {
-			conc = 5
-		}
-		sem := make(chan struct{}, conc)
-		for i, r := range repos {
-			if r.Ahead <= 0 {
-				results = append(results, PushResult{
-					Index:  i,
-					Name:   r.Name,
-					Output: "Skipped: no commits ahead of upstream",
-				})
-				continue
-			}
-			wg.Add(1)
-			go func(idx int, repo domain.Repository) {
-				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				output, err := m.gitUC.Push(repo.Path)
-				mu.Lock()
-				results = append(results, PushResult{
-					Index:  idx,
-					Name:   repo.Name,
-					Output: output,
-					Err:    err,
-				})
-				mu.Unlock()
-			}(i, r)
-		}
-
-		wg.Wait()
-		if len(results) > 1 {
-			sort.Slice(results, func(i, j int) bool {
-				return results[i].Index < results[j].Index
-			})
-		}
 		return pushAllDoneMsg{results: results}
 	}
 }
 
 func (m Model) checkoutAllCmd(branch string) tea.Cmd {
 	include := m.filteredPathSet()
-	repos := m.repos
+	repos := append([]domain.Repository(nil), m.repos...)
+	conc := m.concurrency
+	ctx := m.cancelCtx
 	return func() tea.Msg {
-		var (
-			wg      sync.WaitGroup
-			mu      sync.Mutex
-			results []BulkCheckoutResult
+		results := runBulkRepoOp(
+			ctx,
+			repos,
+			conc,
+			func(idx int, r domain.Repository) (BulkCheckoutResult, bool) {
+				if !include[r.Path] {
+					return BulkCheckoutResult{
+						Index:  idx,
+						Name:   r.Name,
+						Branch: branch,
+						Err:    fmt.Errorf("skipped: not in current filter"),
+					}, true
+				}
+				return BulkCheckoutResult{}, false
+			},
+			func(idx int, r domain.Repository) BulkCheckoutResult {
+				err := m.gitUC.CheckoutBranch(r.Path, branch)
+				return BulkCheckoutResult{Index: idx, Name: r.Name, Branch: branch, Err: err}
+			},
+			func(idx int, r domain.Repository, err error) BulkCheckoutResult {
+				return BulkCheckoutResult{Index: idx, Name: r.Name, Branch: branch, Err: err}
+			},
 		)
-		conc := m.concurrency
-		if conc < 1 {
-			conc = 5
-		}
-		sem := make(chan struct{}, conc)
-		for i, r := range repos {
-			if !include[r.Path] {
-				results = append(results, BulkCheckoutResult{
-					Index:  i,
-					Name:   r.Name,
-					Branch: branch,
-					Err:    fmt.Errorf("skipped: not in current filter"),
-				})
-				continue
-			}
-			wg.Add(1)
-			go func(idx int, name, path string) {
-				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				err := m.gitUC.CheckoutBranch(path, branch)
-				mu.Lock()
-				results = append(results, BulkCheckoutResult{
-					Index:  idx,
-					Name:   name,
-					Branch: branch,
-					Err:    err,
-				})
-				mu.Unlock()
-			}(i, r.Name, r.Path)
-		}
-		wg.Wait()
-		sort.Slice(results, func(i, j int) bool {
-			return results[i].Index < results[j].Index
-		})
 		return checkoutAllDoneMsg{results: results}
 	}
 }
 
 func (m Model) stashAllCmd() tea.Cmd {
 	include := m.filteredPathSet()
-	repos := m.repos
+	repos := append([]domain.Repository(nil), m.repos...)
+	conc := m.concurrency
+	ctx := m.cancelCtx
 	return func() tea.Msg {
-		var (
-			wg      sync.WaitGroup
-			mu      sync.Mutex
-			results []BulkStashResult
+		results := runBulkRepoOp(
+			ctx,
+			repos,
+			conc,
+			func(idx int, r domain.Repository) (BulkStashResult, bool) {
+				if !include[r.Path] {
+					return BulkStashResult{
+						Index:  idx,
+						Name:   r.Name,
+						Output: "Skipped: not in current filter",
+					}, true
+				}
+				if !r.IsDirty {
+					return BulkStashResult{
+						Index:  idx,
+						Name:   r.Name,
+						Output: "Skipped: repository is clean (no local changes)",
+					}, true
+				}
+				return BulkStashResult{}, false
+			},
+			func(idx int, r domain.Repository) BulkStashResult {
+				output, err := m.gitUC.Stash(r.Path, "MonoGit Stash")
+				return BulkStashResult{Index: idx, Name: r.Name, Output: output, Err: err}
+			},
+			func(idx int, r domain.Repository, err error) BulkStashResult {
+				return BulkStashResult{Index: idx, Name: r.Name, Err: err}
+			},
 		)
-		conc := m.concurrency
-		if conc < 1 {
-			conc = 5
-		}
-		sem := make(chan struct{}, conc)
-		for i, r := range repos {
-			if !include[r.Path] {
-				results = append(results, BulkStashResult{
-					Index:  i,
-					Name:   r.Name,
-					Output: "Skipped: not in current filter",
-				})
-				continue
-			}
-			if !r.IsDirty {
-				results = append(results, BulkStashResult{
-					Index:  i,
-					Name:   r.Name,
-					Output: "Skipped: repository is clean (no local changes)",
-				})
-				continue
-			}
-			wg.Add(1)
-			go func(idx int, name, path string) {
-				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				output, err := m.gitUC.Stash(path, "MonoGit Stash")
-				mu.Lock()
-				results = append(results, BulkStashResult{
-					Index:  idx,
-					Name:   name,
-					Output: output,
-					Err:    err,
-				})
-				mu.Unlock()
-			}(i, r.Name, r.Path)
-		}
-		wg.Wait()
-		sort.Slice(results, func(i, j int) bool {
-			return results[i].Index < results[j].Index
-		})
 		return stashAllDoneMsg{results: results}
 	}
 }
@@ -399,18 +428,42 @@ func (m Model) stashAllCmd() tea.Cmd {
 func (m Model) commitAllCmd(index int, path string, message string) tea.Cmd {
 	return func() tea.Msg {
 		output, err := m.gitUC.CommitAll(path, message)
-		return commitDoneMsg{index: index, output: output, err: err}
+		return commitDoneMsg{index: index, repoPath: path, output: output, err: err}
 	}
 }
 
 func (m Model) commitSelectedCmd(index int, path string, files []string, message string) tea.Cmd {
 	return func() tea.Msg {
 		output, err := m.gitUC.CommitSelected(path, files, message)
-		return commitDoneMsg{index: index, output: output, err: err}
+		return commitDoneMsg{index: index, repoPath: path, output: output, err: err}
+	}
+}
+
+func (m Model) commitAmendCmd(index int, path string, message string) tea.Cmd {
+	return func() tea.Msg {
+		output, err := m.gitUC.CommitAmend(path, message)
+		return commitDoneMsg{index: index, repoPath: path, output: output, err: err}
+	}
+}
+
+func (m Model) fetchLastCommitMessageCmd(repoPath string) tea.Cmd {
+	return func() tea.Msg {
+		msg, err := m.gitUC.GetLastCommitMessage(repoPath)
+		return lastCommitMsgLoadedMsg{repoPath: repoPath, message: msg, err: err}
+	}
+}
+
+func (m Model) fetchCommitShowCmd(repoPath string, hash string) tea.Cmd {
+	return func() tea.Msg {
+		content, err := m.gitUC.GetCommitShow(repoPath, hash)
+		return commitShowMsg{repoPath: repoPath, hash: hash, content: content, err: err}
 	}
 }
 
 func tickCmd(interval time.Duration) tea.Cmd {
+	if interval <= 0 {
+		return nil
+	}
 	return tea.Tick(interval, func(t time.Time) tea.Msg {
 		return tickMsg(t)
 	})
@@ -450,7 +503,7 @@ func (m Model) fetchFilesCmd(repoPath string) tea.Cmd {
 		if err != nil {
 			return errMsg{Err: err}
 		}
-		return gitFilesMsg{files}
+		return gitFilesMsg{repoPath: repoPath, files: files}
 	}
 }
 
@@ -460,7 +513,7 @@ func (m Model) fetchBranchesCmd(repoPath string) tea.Cmd {
 		if err != nil {
 			return errMsg{Err: err}
 		}
-		return gitBranchesMsg{branches}
+		return gitBranchesMsg{repoPath: repoPath, branches: branches}
 	}
 }
 
@@ -484,7 +537,7 @@ func (m Model) fetchStashesCmd(repoPath string) tea.Cmd {
 		if err != nil {
 			return errMsg{Err: err}
 		}
-		return gitStashesMsg{stashes}
+		return gitStashesMsg{repoPath: repoPath, stashes: stashes}
 	}
 }
 
@@ -506,12 +559,12 @@ func (m Model) fetchStashFilesCmd(repoPath string, stashIndex int) tea.Cmd {
 	return func() tea.Msg {
 		files, err := m.gitUC.GetStashFiles(repoPath, stashIndex)
 		if err != nil {
-			return stashFilesMsg{files: []string{fmt.Sprintf("Error: %s", err)}}
+			return stashFilesMsg{repoPath: repoPath, files: []string{fmt.Sprintf("Error: %s", err)}}
 		}
 		if files == nil {
 			files = []string{}
 		}
-		return stashFilesMsg{files: files}
+		return stashFilesMsg{repoPath: repoPath, files: files}
 	}
 }
 
@@ -523,14 +576,28 @@ func (m Model) stashPopIndexCmd(index int, repoPath string, stashIndex int) tea.
 }
 
 func (m Model) fetchDiffCmd(repoPath string, f domain.FileStatus) tea.Cmd {
+	ignoreWS := m.diffIgnoreWhitespace
 	return func() tea.Msg {
-		diff, err := m.gitUC.GetDiff(repoPath, f)
+		diff, err := m.gitUC.GetDiffWithOptions(repoPath, f, ignoreWS)
 		return gitDiffMsg{
 			repoPath: repoPath,
 			fileName: f.Name,
 			diff:     diff,
 			err:      err,
 		}
+	}
+}
+
+func (m Model) applyHunkPatchCmd(repoPath string, patch string, cached bool, reverse bool) tea.Cmd {
+	return func() tea.Msg {
+		if err := m.gitUC.ApplyPatch(repoPath, patch, cached, reverse); err != nil {
+			return errMsg{Err: err}
+		}
+		files, err := m.gitUC.GetFiles(repoPath)
+		if err != nil {
+			return errMsg{Err: err}
+		}
+		return gitFilesMsg{repoPath: repoPath, files: files}
 	}
 }
 
@@ -570,7 +637,7 @@ func (m Model) stageByPatternCmd(repoPath string, pattern string) tea.Cmd {
 			return errMsg{Err: err}
 		}
 		files, _ := m.gitUC.GetFiles(repoPath)
-		return gitFilesMsg{files}
+		return gitFilesMsg{repoPath: repoPath, files: files}
 	}
 }
 
@@ -585,7 +652,7 @@ func (m Model) toggleFileCmd(repoPath string, f domain.FileStatus) tea.Cmd {
 		if err != nil {
 			return errMsg{Err: err}
 		}
-		return gitFilesMsg{files}
+		return gitFilesMsg{repoPath: repoPath, files: files}
 	}
 }
 
@@ -596,14 +663,14 @@ func (m Model) discardChangesCmd(repoPath string, f domain.FileStatus) tea.Cmd {
 			return errMsg{Err: err}
 		}
 		files, _ := m.gitUC.GetFiles(repoPath)
-		return gitFilesMsg{files}
+		return gitFilesMsg{repoPath: repoPath, files: files}
 	}
 }
 
 func (m Model) checkoutBranchCmd(index int, repoPath string, branch string) tea.Cmd {
 	return func() tea.Msg {
 		err := m.gitUC.CheckoutBranch(repoPath, branch)
-		return checkoutBranchDoneMsg{index: index, err: err}
+		return checkoutBranchDoneMsg{index: index, repoPath: repoPath, branch: branch, err: err}
 	}
 }
 
@@ -708,21 +775,45 @@ func (m Model) openEditorCmd(repoPath string, editorName string) tea.Cmd {
 	}
 }
 
+func validateBrowserURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fmt.Errorf("empty remote URL")
+	}
+	if strings.HasPrefix(raw, "-") {
+		return fmt.Errorf("unsafe remote URL")
+	}
+	if strings.ContainsAny(raw, "\x00\r\n\t") {
+		return fmt.Errorf("remote URL contains control characters")
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid remote URL: %w", err)
+	}
+	if (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+		return fmt.Errorf("unsupported browser URL scheme: %q", parsed.Scheme)
+	}
+	return nil
+}
+
 func (m Model) openInBrowserCmd(repoPath string) tea.Cmd {
 	return func() tea.Msg {
-		url, err := m.gitUC.GetRemoteURL(repoPath)
+		rawURL, err := m.gitUC.GetRemoteURL(repoPath)
 		if err != nil {
+			return openBrowserMsg{err: err}
+		}
+		if err := validateBrowserURL(rawURL); err != nil {
 			return openBrowserMsg{err: err}
 		}
 
 		var cmd *exec.Cmd
 		switch runtime.GOOS {
 		case "darwin":
-			cmd = exec.Command("open", url)
+			cmd = exec.Command("open", rawURL)
 		case "windows":
-			cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+			cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
 		default:
-			cmd = exec.Command("xdg-open", url)
+			cmd = exec.Command("xdg-open", rawURL)
 		}
 
 		err = cmd.Run()
@@ -730,7 +821,7 @@ func (m Model) openInBrowserCmd(repoPath string) tea.Cmd {
 			return openBrowserMsg{err: fmt.Errorf("failed to open browser: %w", err)}
 		}
 
-		return openBrowserMsg{url: url}
+		return openBrowserMsg{url: rawURL}
 	}
 }
 
@@ -748,6 +839,9 @@ func (m Model) openWorktreeTerminalCmd(repoPath string, branch string) tea.Cmd {
 		if err := cmd.Start(); err != nil {
 			return openWorktreeTerminalMsg{err: fmt.Errorf("failed to open terminal: %w", err)}
 		}
+		go func() {
+			_ = cmd.Wait()
+		}()
 		return openWorktreeTerminalMsg{path: wtPath}
 	}
 }
@@ -756,13 +850,13 @@ func (m Model) fetchConflictFilesCmd(repoPath string) tea.Cmd {
 	return func() tea.Msg {
 		hasConflicts, err := m.gitUC.HasConflicts(repoPath)
 		if err != nil || !hasConflicts {
-			return conflictFilesMsg{files: nil}
+			return conflictFilesMsg{repoPath: repoPath, files: nil}
 		}
 		files, err := m.gitUC.ListConflictingFiles(repoPath)
 		if err != nil {
 			return errMsg{Err: err}
 		}
-		return conflictFilesMsg{files: files}
+		return conflictFilesMsg{repoPath: repoPath, files: files}
 	}
 }
 
@@ -772,7 +866,7 @@ func (m Model) fetchCompactDiffCmd(repoPath string, f domain.FileStatus) tea.Cmd
 		if err != nil {
 			return errMsg{Err: err}
 		}
-		return compactDiffMsg{changes: changes}
+		return compactDiffMsg{repoPath: repoPath, changes: changes}
 	}
 }
 
@@ -819,7 +913,10 @@ func (m Model) scanEditorsCmd() tea.Cmd {
 			}
 			filterKeywords := []string{"Code", "Editor", "Studio", "IDE", "Rider", "Text", "Vim", "Sublime", "Zed", "Cursor", "Antigravity", "Atom"}
 			for _, query := range queries {
-				if out, err := exec.Command("mdfind", query).Output(); err == nil {
+				mdCtx, mdCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				out, err := exec.CommandContext(mdCtx, "mdfind", query).Output()
+				mdCancel()
+				if err == nil {
 					paths := strings.Split(string(out), "\n")
 					for _, path := range paths {
 						path = strings.TrimSpace(path)
@@ -919,12 +1016,12 @@ func (m Model) exportCommandLogCmd(rootPath string) tea.Cmd {
 		for _, entry := range logs {
 			status := "SUCCESS"
 			if entry.Error != nil {
-				status = "FAILED: " + entry.Error.Error()
+				status = "FAILED: " + redactSensitiveText(entry.Error.Error())
 			}
 			if _, err := fmt.Fprintf(f, "[%s] %s > %s: %s\n%s\n\n",
 				entry.Time.Format("2006-01-02 15:04:05"),
 				entry.RepoName, entry.Command, status,
-				entry.Output); err != nil {
+				redactSensitiveText(entry.Output)); err != nil {
 				_ = f.Close()
 				return exportLogMsg{err: err}
 			}
@@ -970,7 +1067,7 @@ func (m Model) revertCmd(index int, path string, hash string) tea.Cmd {
 func (m Model) fetchRebaseCommitsCmd(path string, n int) tea.Cmd {
 	return func() tea.Msg {
 		items, err := m.gitUC.GetRebaseCommits(path, n)
-		return rebaseCommitsMsg{items: items, err: err}
+		return rebaseCommitsMsg{repoPath: path, items: items, err: err}
 	}
 }
 

@@ -393,4 +393,460 @@ func TestJumpListForwardDoesNotGoBackwards(t *testing.T) {
 	if m.cursor != 0 {
 		t.Fatalf("ctrl+o moved to %d, want 0", m.cursor)
 	}
+	m.jumpTo(1)
+	if m.cursor != 1 {
+		t.Fatalf("ctrl+i moved to %d, want 1", m.cursor)
+	}
+}
+
+func TestSpacebarWorksInTagAndStatusFilterModals(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.repos = []domain.Repository{
+		{Name: "a", Path: "/a", Tags: []string{"backend"}},
+		{Name: "b", Path: "/b", IsDirty: true},
+	}
+	m.invalidateFilterCache()
+
+	// Tag Filter modal: Space (Bubble Tea v2 KeySpace -> "space") must toggle tag selection.
+	m.toggleTagFilter()
+	m.handleTagFilterKeys(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
+	if !m.tagModalSelections[0] {
+		t.Fatal("expected spacebar to toggle tag selection in Tag Filter modal")
+	}
+	m.handleTagFilterKeys(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !m.tagFilterActive || len(m.tagFilter) != 1 || m.tagFilter[0] != "backend" {
+		t.Fatalf("expected active tag filter [backend], got active=%v tags=%v", m.tagFilterActive, m.tagFilter)
+	}
+
+	// Re-opening and cancelling Tag Filter must preserve existing active filter.
+	m.toggleTagFilter()
+	m.handleTagFilterKeys(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if !m.tagFilterActive || len(m.tagFilter) != 1 || m.tagFilter[0] != "backend" {
+		t.Fatalf("cancelling Tag Filter destroyed active filter: active=%v tags=%v", m.tagFilterActive, m.tagFilter)
+	}
+
+	// Status Filter modal: Space must apply the highlighted status filter.
+	m.pushOverlay(OverlayStatusFilter)
+	m.filterModalCursor = int(FilterDirty)
+	m.handleFilterModalKeys(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
+	if m.statusFilter != FilterDirty {
+		t.Fatalf("expected FilterDirty after spacebar, got %v", m.statusFilter)
+	}
+}
+
+func TestStashEnterOpensFilesInsteadOfPopping(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.repos = []domain.Repository{{Name: "a", Path: "/a"}}
+	m.activePanel = LogPanel
+	m.setDetailView(DetailStashes)
+	m.stashes = []domain.StashInfo{{Index: 0, Message: "WIP"}}
+	m.stashFiles = []string{"main.go"}
+
+	m.routeKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.showConfirmModal() {
+		t.Fatal("Enter in stash view should open stash files, not pop confirmation modal")
+	}
+	if !m.stashFilesFocus {
+		t.Fatal("expected Enter in stash view to focus stash files")
+	}
+}
+
+func TestCommitWizardCancelAndKeyIsolation(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.repos = []domain.Repository{{Name: "a", Path: "/a"}}
+	m.activePanel = CommitWizardPanel
+	m.commitStep = StepAddOption
+
+	// Normal-mode 'q' must not quit while Commit Wizard is open.
+	m.routeKey(tea.KeyPressMsg{Code: 'q', Text: "q"})
+	if m.quitting {
+		t.Fatal("CommitWizardPanel leaked 'q' to normal mode")
+	}
+
+	// Cancelling OverlayInput for commit must reset activePanel and commitStep.
+	m.commitStep = StepMessage
+	m.pushOverlay(OverlayInput)
+	m.inputAction = "commit"
+	m.routeKey(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if m.activePanel != RepoPanel || m.commitStep != StepAddOption {
+		t.Fatalf("expected Commit Wizard reset on Esc, got panel=%v step=%v", m.activePanel, m.commitStep)
+	}
+}
+
+func TestPaletteEnterRunsHighlightedCursorMatch(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.openPalette()
+	m.paletteInput.SetValue("p")
+	// Matches for "p": pull-all (0), push-all (1)
+	m.paletteCursor = 1
+
+	m.handlePaletteKeys(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.confirmModalAction != "push_all" {
+		t.Fatalf("expected highlighted command push_all to run, got action=%q status=%q", m.confirmModalAction, m.statusMsg)
+	}
+}
+
+func TestStaleAsyncFilesIgnoredAfterRepoSwitch(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.repos = []domain.Repository{
+		{Name: "a", Path: "/a"},
+		{Name: "b", Path: "/b"},
+	}
+	m.cursor = 1 // currently on /b
+
+	m.handleGitFiles(gitFilesMsg{
+		repoPath: "/a",
+		files:    []domain.FileStatus{{Name: "stale.go"}},
+	})
+	if len(m.files) != 0 {
+		t.Fatalf("stale gitFilesMsg from /a overwrote files for /b: %+v", m.files)
+	}
+}
+
+func TestBranchDeleteModalGuardsLocalRemoteAndEnter(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.repos = []domain.Repository{{Name: "a", Path: "/a"}}
+	m.branches = []domain.BranchInfo{{Name: "origin/feat", IsLocal: false, IsRemote: true}}
+	m.branchCursor = 0
+	m.pushOverlay(OverlayConfirm)
+	m.confirmModalAction = "delete_branch_options"
+
+	// Enter and 'l' must be ignored for a remote-only branch.
+	m.handleConfirmModalKeys(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !m.showConfirmModal() {
+		t.Fatal("Enter should not confirm delete_branch_options")
+	}
+	m.handleConfirmModalKeys(tea.KeyPressMsg{Code: 'l', Text: "l"})
+	if !m.showConfirmModal() {
+		t.Fatal("'l' should be ignored on remote-only branch")
+	}
+}
+
+func TestRenderHeaderBetweenANSISafeNoPanic(t *testing.T) {
+	left := ui.BrandMonoStyle.Render("MonoGit") + " │ " + ui.SubtleStyle.Render("12 repos")
+	right := ui.ErrorStyle.Render("✗ Fetch failed for a-very-long-repository-name (see log 'o')")
+	for _, w := range []int{20, 35, 50, 80} {
+		out := renderHeaderBetween(left, right, w)
+		if got := lipgloss.Width(out); got > w {
+			t.Errorf("width=%d: renderHeaderBetween overflowed with width %d: %q", w, got, stripANSI(out))
+		}
+	}
+}
+
+func TestSplitDiffPreservesBinaryAndPureRenameNotices(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.splitDiff = true
+	m.width = 120
+	m.height = 40
+
+	m.parsedDiff = parseUnifiedDiff("diff --git a/logo.png b/logo.png\nBinary files a/logo.png and b/logo.png differ\n")
+	binOut := stripANSI(m.renderSplitDiffBody(100))
+	if !strings.Contains(binOut, "Binary files a/logo.png and b/logo.png differ") {
+		t.Errorf("split diff hid binary notice: %q", binOut)
+	}
+
+	m.parsedDiff = parseUnifiedDiff("diff --git a/old.go b/new.go\nsimilarity index 100%\nrename from old.go\nrename to new.go\n")
+	renOut := stripANSI(m.renderSplitDiffBody(100))
+	if !strings.Contains(renOut, "rename from old.go") || !strings.Contains(renOut, "rename to new.go") {
+		t.Errorf("split diff hid pure rename metadata: %q", renOut)
+	}
+}
+
+func TestTruncatePathLeftRespectsUTF8AndDisplayWidth(t *testing.T) {
+	path := "src/日本語/café/arquivo_muito_longo.go"
+	got := truncatePathLeft(path, 16)
+	if lipgloss.Width(got) > 16 {
+		t.Errorf("truncatePathLeft width = %d, want <= 16: %q", lipgloss.Width(got), got)
+	}
+	if !strings.HasPrefix(got, "…") {
+		t.Errorf("expected ellipsis prefix, got %q", got)
+	}
+}
+
+func TestJumpHunkDoesNotGetStuckNearEOF(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.splitDiff = false
+	m.diffViewport.SetWidth(80)
+	m.diffViewport.SetHeight(20)
+	m.parsedDiff = parseUnifiedDiff("@@ -1,2 +1,2 @@\n-a\n+b\n@@ -10,2 +10,2 @@\n-c\n+d\n")
+	m.refreshDiffViewport()
+
+	// All lines fit inside height 20, so YOffset stays 0 -> jumping forward should report "Last hunk".
+	m.jumpHunk(1)
+	if m.statusMsg != "Last hunk" {
+		t.Errorf("expected 'Last hunk' when already at bottom, got %q", m.statusMsg)
+	}
+}
+
+func TestPaletteSortOrdersByStatusAndName(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.repos = []domain.Repository{
+		{Name: "alpha-clean", Path: "/a"},
+		{Name: "beta-dirty", Path: "/b", IsDirty: true},
+		{Name: "gamma-conflict", Path: "/c", HasConflicts: true},
+		{Name: "delta-behind", Path: "/d", Behind: 2},
+	}
+	m.invalidateFilterCache()
+
+	m.runPaletteCommand(":sort status")
+	got := m.filteredRepos()
+	wantOrder := []string{"gamma-conflict", "beta-dirty", "delta-behind", "alpha-clean"}
+	for i, want := range wantOrder {
+		if got[i].Name != want {
+			t.Fatalf("sort status[%d] = %q, want %q (full: %+v)", i, got[i].Name, want, got)
+		}
+	}
+
+	m.runPaletteCommand(":sort name")
+	got = m.filteredRepos()
+	if got[0].Name != "alpha-clean" {
+		t.Fatalf("sort name[0] = %q, want alpha-clean", got[0].Name)
+	}
+}
+
+func TestDiffViewerEditorTargetsSelectedFile(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.repos = []domain.Repository{{Name: "repo", Path: "/ws/repo"}}
+	m.setDetailView(DetailDiff)
+	m.activePanel = DiffPanel
+	m.files = []domain.FileStatus{{Name: "internal/app.go", Modified: true}}
+	m.fileCursor = 0
+
+	m.handleDiffKeys(tea.KeyPressMsg{Code: 'e', Text: "e"})
+	if m.pendingEditorTarget != "/ws/repo/internal/app.go" {
+		t.Fatalf("pendingEditorTarget = %q, want /ws/repo/internal/app.go", m.pendingEditorTarget)
+	}
+}
+
+func TestCtrlCQuitsFromAnyModal(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.pushOverlay(OverlayConfirm)
+	m.confirmModalAction = "push"
+
+	_, cmd := m.routeKey(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	if !m.quitting || cmd == nil {
+		t.Fatal("expected ctrl+c to quit cleanly from confirm modal")
+	}
+}
+
+func TestExtractHunkPatchSelectsSingleHunk(t *testing.T) {
+	raw := "diff --git a/foo.go b/foo.go\n--- a/foo.go\n+++ b/foo.go\n@@ -1,2 +1,2 @@\n-old1\n+new1\n@@ -10,2 +10,2 @@\n-old2\n+new2\n"
+	p0 := extractHunkPatch(raw, 0)
+	if !strings.Contains(p0, "+new1") || strings.Contains(p0, "+new2") {
+		t.Fatalf("hunk 0 patch mismatch:\n%s", p0)
+	}
+	p1 := extractHunkPatch(raw, 1)
+	if !strings.Contains(p1, "+new2") || strings.Contains(p1, "+new1") {
+		t.Fatalf("hunk 1 patch mismatch:\n%s", p1)
+	}
+}
+
+func TestDiffSearchAndWhitespaceToggle(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.splitDiff = false
+	m.diffViewport.SetWidth(80)
+	m.diffViewport.SetHeight(5)
+	m.parsedDiff = parseUnifiedDiff("@@ -1,8 +1,8 @@\n line1\n line2\n line3\n line4\n line5\n+targetNeedle\n line7\n line8\n")
+	m.refreshDiffViewport()
+
+	m.diffSearchQuery = "targetneedle"
+	m.jumpDiffSearch(1)
+	if !strings.Contains(m.statusMsg, "Match 1/1") {
+		t.Fatalf("expected Match 1/1, got %q", m.statusMsg)
+	}
+	if m.diffViewport.YOffset() == 0 {
+		t.Fatal("expected diff viewport to scroll to matching line")
+	}
+
+	m.handleDiffKeys(tea.KeyPressMsg{Code: 'W', Text: "W"})
+	if !m.diffIgnoreWhitespace {
+		t.Fatal("expected W to toggle diffIgnoreWhitespace on")
+	}
+}
+
+func TestConventionalPrefixCycleOnTab(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.pushOverlay(OverlayInput)
+	m.inputAction = "commit"
+	m.commitInput.SetValue("add login")
+
+	m.handleInputKeys(tea.KeyPressMsg{Code: tea.KeyTab})
+	if got := m.commitInput.Value(); got != "feat: add login" {
+		t.Fatalf("after 1st Tab = %q, want 'feat: add login'", got)
+	}
+	m.handleInputKeys(tea.KeyPressMsg{Code: tea.KeyTab})
+	if got := m.commitInput.Value(); got != "fix: add login" {
+		t.Fatalf("after 2nd Tab = %q, want 'fix: add login'", got)
+	}
+}
+
+func TestBulkProgressBusyLabel(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.scanning = false
+	m.startBulkProgress("Fetching", 42)
+	m.bulkProgress.Store(12)
+
+	if got := m.busyLabel(); got != "Fetching 12/42…" {
+		t.Fatalf("busyLabel = %q, want 'Fetching 12/42…'", got)
+	}
+	m.clearBulkProgress()
+	if got := m.busyLabel(); got == "Fetching 12/42…" {
+		t.Fatal("clearBulkProgress did not clear label")
+	}
+}
+
+func TestCommitWizardNavigationAndDirectCommitFromFiles(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.repos = []domain.Repository{{Name: "app", Path: "/tmp/app", IsDirty: true}}
+	m.invalidateFilterCache()
+	m.handleResize(tea.WindowSizeMsg{Width: 120, Height: 40})
+
+	// Open commit wizard and move cursor down/up, then press enter on option 0 (Add all)
+	m.routeKey(keyPress("c"))
+	if m.activePanel != CommitWizardPanel || m.commitWizardCursor != 0 {
+		t.Fatalf("expected CommitWizardPanel cursor 0, got panel=%v cursor=%d", m.activePanel, m.commitWizardCursor)
+	}
+	m.routeKey(keyPress("j"))
+	if m.commitWizardCursor != 1 {
+		t.Fatalf("expected cursor 1 after j, got %d", m.commitWizardCursor)
+	}
+	m.routeKey(keyPress("k"))
+	if m.commitWizardCursor != 0 {
+		t.Fatalf("expected cursor 0 after k, got %d", m.commitWizardCursor)
+	}
+	_, cmd := m.routeKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd == nil || m.commitStep != StepMessage || m.commitMode != CommitModeAll {
+		t.Fatalf("expected Enter on option 0 to start CommitModeAll StepMessage, got step=%v mode=%v cmd=%v", m.commitStep, m.commitMode, cmd != nil)
+	}
+
+	// Pressing 'c' from DetailFiles with files selected skips StepAddOption and preserves selection
+	m.cancelSpecialModes()
+	m.setDetailView(DetailFiles)
+	m.activePanel = LogPanel
+	m.files = []domain.FileStatus{{Name: "a.go", Modified: true}, {Name: "b.go", Modified: true}}
+	m.routeKey(keyPress("a"))
+	if len(m.selectedFiles()) != 2 {
+		t.Fatalf("expected 'a' in DetailFiles to select all 2 files, got %d", len(m.selectedFiles()))
+	}
+	_, cmd = m.routeKey(keyPress("c"))
+	if cmd == nil || m.commitMode != CommitModeSelected || len(m.pendingCommitFiles) != 2 {
+		t.Fatalf("expected 'c' from DetailFiles to preserve 2 selected files, got mode=%v pending=%v", m.commitMode, m.pendingCommitFiles)
+	}
+}
+
+func TestHelpPreservesPreviousPanelAcrossViews(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*Model)
+		want  Panel
+	}{
+		{
+			name:  "diff viewer",
+			setup: func(m *Model) { m.setDetailView(DetailDiff); m.activePanel = DiffPanel },
+			want:  DiffPanel,
+		},
+		{
+			name: "rebase panel",
+			setup: func(m *Model) {
+				m.setDetailView(DetailRebase)
+				m.activePanel = RebasePanel
+				m.rebaseItems = []domain.RebaseItem{{Hash: "abc1234", Action: "pick", Message: "init"}}
+			},
+			want: RebasePanel,
+		},
+		{
+			name:  "log panel",
+			setup: func(m *Model) { m.setDetailView(DetailLog); m.activePanel = LogPanel },
+			want:  LogPanel,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewModel("/tmp", 0, nil)
+			m.showSplash = false
+			m.repos = []domain.Repository{{Name: "app", Path: "/tmp/app"}}
+			m.invalidateFilterCache()
+			m.handleResize(tea.WindowSizeMsg{Width: 120, Height: 40})
+			tc.setup(&m)
+
+			m.routeKey(keyPress("?"))
+			if !m.showHelp() {
+				t.Fatalf("expected ? to open help in %s", tc.name)
+			}
+			m.routeKey(tea.KeyPressMsg{Code: tea.KeyEscape})
+			if m.showHelp() {
+				t.Fatalf("expected esc to close help in %s", tc.name)
+			}
+			if m.activePanel != tc.want {
+				t.Fatalf("after closing help in %s: activePanel = %v, want %v", tc.name, m.activePanel, tc.want)
+			}
+		})
+	}
+}
+
+func TestDiffViewerGuardsMutatingKeysWhenInspectingCommit(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.repos = []domain.Repository{{Name: "app", Path: "/tmp/app"}}
+	m.invalidateFilterCache()
+	m.handleResize(tea.WindowSizeMsg{Width: 120, Height: 40})
+
+	m.Update(commitShowMsg{repoPath: "/tmp/app", hash: "abc1234", content: "diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n"})
+	if m.diffCommitHash != "abc1234" {
+		t.Fatalf("expected diffCommitHash=abc1234, got %q", m.diffCommitHash)
+	}
+
+	for _, k := range []tea.KeyMsg{tea.KeyPressMsg{Code: tea.KeySpace}, keyPress("s"), keyPress("x"), keyPress("e")} {
+		_, cmd := m.routeKey(k)
+		if cmd != nil || m.showConfirmModal() {
+			t.Fatalf("key %q should be guarded while inspecting a commit (cmd=%v confirm=%v)", k.String(), cmd != nil, m.showConfirmModal())
+		}
+	}
+}
+
+func TestConfigPanelRatioBoundsAndTagCacheInvalidation(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.repos = []domain.Repository{{Name: "app", Path: "/tmp/app"}}
+	m.invalidateFilterCache()
+	m.handleResize(tea.WindowSizeMsg{Width: 120, Height: 40})
+
+	// Ratio cannot go below minLeftPanelRatio (0.25) in ConfigPanel
+	m.activePanel = ConfigPanel
+	m.configCursor = configPanelRatioIdx
+	m.leftPanelRatio = minLeftPanelRatio
+	m.routeKey(keyPress("h"))
+	if m.leftPanelRatio < minLeftPanelRatio {
+		t.Fatalf("leftPanelRatio dropped below minLeftPanelRatio: %v < %v", m.leftPanelRatio, minLeftPanelRatio)
+	}
+
+	// Adding a tag invalidates FilterTagged cache
+	m.activePanel = RepoPanel
+	m.statusFilter = FilterTagged
+	if len(m.filteredRepos()) != 0 {
+		t.Fatalf("expected 0 tagged repos before adding tag")
+	}
+	m.addTagToRepo("/tmp/app", "backend")
+	if len(m.filteredRepos()) != 1 {
+		t.Fatalf("expected 1 tagged repo after addTagToRepo, got %d", len(m.filteredRepos()))
+	}
+	m.removeTagFromRepo("/tmp/app", "backend")
+	if len(m.filteredRepos()) != 0 {
+		t.Fatalf("expected 0 tagged repos after removeTagFromRepo, got %d", len(m.filteredRepos()))
+	}
 }

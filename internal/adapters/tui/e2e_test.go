@@ -25,9 +25,12 @@ func buildWorkspace(t *testing.T) string {
 	root := t.TempDir()
 	run := func(dir string, args ...string) {
 		t.Helper()
-		cmd := exec.Command("git", args...)
+		fullArgs := append([]string{"-c", "commit.gpgsign=false"}, args...)
+		cmd := exec.Command("git", fullArgs...)
 		cmd.Dir = dir
 		cmd.Env = append(cmd.Environ(),
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_CONFIG_SYSTEM=/dev/null",
 			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
 			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
 		)
@@ -42,6 +45,9 @@ func buildWorkspace(t *testing.T) string {
 			t.Fatalf("mkdir %s: %v", dir, err)
 		}
 		run(dir, "init", "-q", ".")
+		run(dir, "config", "commit.gpgsign", "false")
+		run(dir, "config", "user.name", "t")
+		run(dir, "config", "user.email", "t@t")
 		writeFile(t, filepath.Join(dir, "f.txt"), "hello "+name+"\n")
 		run(dir, "add", ".")
 		run(dir, "commit", "-qm", "feat: initial "+name)
@@ -184,5 +190,122 @@ func TestDiffViewerAgainstRealRepository(t *testing.T) {
 	lines := strings.Split(m.render(), "\n")
 	if !strings.Contains(stripANSI(lines[len(lines)-1]), "? help") {
 		t.Errorf("footer missing from the diff viewer")
+	}
+}
+
+// TestCommitWizardAllAndSelectedAgainstRealRepo verifies both 'a' (add all) and
+// 'v' (select files manually) commit flows end-to-end against real git repos.
+func TestCommitWizardAllAndSelectedAgainstRealRepo(t *testing.T) {
+	root := buildWorkspace(t)
+
+	// Add a second untracked file to alpha so we can test committing only 1 of 2 files.
+	writeFile(t, filepath.Join(root, "alpha", "extra.txt"), "extra file\n")
+
+	uc := usecase.NewGitUseCase(git.NewGitCLIAdapter())
+	m := NewModel(root, time.Minute, uc)
+	m.showSplash = false
+	m.handleResize(tea.WindowSizeMsg{Width: 140, Height: 44})
+	m.Update(m.scanReposCmd(root)())
+
+	// Select alpha
+	for i, r := range m.repos {
+		if r.Name == "alpha" {
+			m.cursor = i
+		}
+	}
+
+	// Flow 1: Commit Selected ('c' -> 'v' -> select 1 file -> enter -> message -> confirm)
+	_, _ = m.routeKey(keyPress("c"))
+	if m.activePanel != CommitWizardPanel || m.commitStep != StepAddOption {
+		t.Fatalf("expected CommitWizardPanel StepAddOption, got panel=%v step=%v", m.activePanel, m.commitStep)
+	}
+
+	_, cmd := m.routeKey(keyPress("v"))
+	if cmd == nil {
+		t.Fatal("pressing 'v' in Commit Wizard did not fetch files")
+	}
+	m.Update(cmd())
+	if !m.showFiles() || m.commitStep != StepSelectFiles {
+		t.Fatalf("expected DetailFiles StepSelectFiles, got detail=%v step=%v", m.detailView, m.commitStep)
+	}
+	if len(m.files) != 2 {
+		t.Fatalf("expected 2 changed files in alpha, got %d: %+v", len(m.files), m.files)
+	}
+
+	// Toggle first file with space
+	_, _ = m.routeKey(tea.KeyPressMsg{Code: tea.KeySpace})
+	if len(m.selectedFiles()) != 1 {
+		t.Fatalf("expected 1 selected file after space, got %d", len(m.selectedFiles()))
+	}
+
+	// Press enter to advance to commit message
+	_, cmd = m.routeKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("pressing enter with selected files did not advance to message step")
+	}
+	if len(m.pendingCommitFiles) != 1 {
+		t.Fatalf("pendingCommitFiles lost on DetailFiles -> DetailLog transition: %+v", m.pendingCommitFiles)
+	}
+	m.Update(cmd())
+	if !m.inputMode() || m.inputAction != "commit" {
+		t.Fatalf("expected OverlayInput for commit, got overlays=%v action=%q", m.overlays, m.inputAction)
+	}
+
+	m.commitInput.SetValue("feat: commit selected file")
+	_, _ = m.routeKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.confirmModalAction != "commit" {
+		t.Fatalf("expected confirm modal for commit, got %q", m.confirmModalAction)
+	}
+
+	_, cmd = m.routeKey(keyPress("y"))
+	if cmd == nil {
+		t.Fatal("confirming selected commit did not dispatch commit command")
+	}
+	doneMsg := cmd().(commitDoneMsg)
+	if doneMsg.err != nil {
+		t.Fatalf("CommitSelected failed: %v (output=%s)", doneMsg.err, doneMsg.output)
+	}
+
+	// Verify 1 file still remains dirty in alpha
+	remaining, err := uc.GetFiles(m.repos[m.cursor].Path)
+	if err != nil {
+		t.Fatalf("GetFiles after CommitSelected: %v", err)
+	}
+	if len(remaining) != 1 {
+		t.Fatalf("expected 1 remaining uncommitted file, got %d: %+v", len(remaining), remaining)
+	}
+
+	// Flow 2: Commit All ('c' -> 'a' -> message -> confirm)
+	m.cancelSpecialModes()
+	m.activePanel = RepoPanel
+	_, _ = m.routeKey(keyPress("c"))
+	_, cmd = m.routeKey(keyPress("a"))
+	if cmd == nil {
+		t.Fatal("pressing 'a' in Commit Wizard did nothing")
+	}
+	if m.commitStep != StepMessage || m.commitMode != CommitModeAll {
+		t.Fatalf("expected StepMessage CommitModeAll after 'a', got step=%v mode=%v", m.commitStep, m.commitMode)
+	}
+	m.Update(cmd())
+	if !m.inputMode() || m.inputAction != "commit" {
+		t.Fatalf("expected OverlayInput for commit all, got overlays=%v action=%q", m.overlays, m.inputAction)
+	}
+	m.commitInput.SetValue("feat: commit remaining file")
+	_, _ = m.routeKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	_, cmd = m.routeKey(keyPress("y"))
+	if cmd == nil {
+		t.Fatal("confirming commit all did not dispatch commit command")
+	}
+	doneMsg = cmd().(commitDoneMsg)
+	if doneMsg.err != nil {
+		t.Fatalf("CommitAll failed: %v (output=%s)", doneMsg.err, doneMsg.output)
+	}
+
+	remaining, err = uc.GetFiles(m.repos[m.cursor].Path)
+	if err != nil {
+		t.Fatalf("GetFiles after CommitAll: %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("expected clean repo after CommitAll, got %d files: %+v", len(remaining), remaining)
 	}
 }

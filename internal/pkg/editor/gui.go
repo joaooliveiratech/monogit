@@ -9,11 +9,21 @@ type GUILauncher struct {
 	Spec CommandSpec
 }
 
+func startAndReap(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
+}
+
 func (l *GUILauncher) Launch(path string) error {
 	if l.Spec.Name == "" {
 		return fmt.Errorf("empty editor command")
 	}
 	args := append(append([]string{}, l.Spec.Args...), path)
 	cmd := exec.Command(l.Spec.Name, args...)
-	return cmd.Start()
+	return startAndReap(cmd)
 }

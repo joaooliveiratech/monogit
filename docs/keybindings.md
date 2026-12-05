@@ -52,6 +52,9 @@ Inside the full-screen diff viewer (`d`):
 | `j \| k` / `↓ \| ↑` | Navigate between changed files |
 | `J \| K` | Jump to next / previous diff hunk |
 | `v \| tab` | Toggle between **Side-by-Side (Split)** and **Unified** diff view |
+| `w` | Toggle soft line wrapping |
+| `z` | Toggle files sidebar (full-width diff zoom) |
+| `h \| l` / `← \| →` | Pan horizontally when line wrap is off (`0` resets) |
 | `ctrl+d \| ctrl+u` | Scroll diff viewport |
 | `gg \| G` | Jump to top / bottom of diff |
 | `space` | Stage or unstage selected file |
@@ -152,7 +155,8 @@ Inside the stash list (`S`):
 
 | Key | Description |
 |-----|-------------|
-| `p | enter` | **Pop** selected stash (confirmation required) |
+| `enter` | **Inspect files** inside the selected stash |
+| `p` | **Pop** selected stash (confirmation required) |
 | `a` | **Apply** selected stash (confirmation required) |
 | `d` | **Drop** selected stash (confirmation required) |
 | `esc` | Return to repository list |

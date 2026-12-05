@@ -6,6 +6,8 @@ import (
 
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
+
+	"github.com/joaooliveiratech/monogit/internal/domain"
 )
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -98,6 +100,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case rebaseDoneMsg:
 		nextModel, cmd = m.handleRebaseDoneMsg(msg)
 	case worktreePathResolvedMsg:
+		if m.isRepoStale(msg.repoPath) {
+			nextModel, cmd = m, nil
+			break
+		}
+		m.pendingBranchName = msg.branch
 		title := "Open terminal for worktree branch '" + msg.branch + "'?"
 		detail := "Branch is active in another worktree."
 		if msg.path != "" {
@@ -105,13 +112,97 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			detail = msg.path
 		}
 		nextModel, cmd = m.promptConfirm(title, detail, "open_worktree_terminal")
+	case clipboardCopiedMsg:
+		if msg.err != nil {
+			m.statusMsg = "Clipboard unavailable: " + msg.err.Error()
+		} else {
+			m.statusMsg = "Copied to clipboard"
+		}
+		nextModel, cmd = m, nil
+	case clipboardPastedMsg:
+		if msg.err != nil {
+			m.statusMsg = "Clipboard unavailable: " + msg.err.Error()
+		} else if msg.text == "" {
+			m.statusMsg = "Clipboard is empty"
+		} else if m.inputMode() {
+			m.commitInput.SetValue(m.commitInput.Value() + msg.text)
+			m.commitInput.CursorEnd()
+			m.statusMsg = "Pasted from clipboard"
+		}
+		nextModel, cmd = m, nil
+	case lastCommitMsgLoadedMsg:
+		if m.isRepoStale(msg.repoPath) {
+			nextModel, cmd = m, nil
+			break
+		}
+		if msg.err != nil {
+			m.statusMsg = "Cannot amend: " + msg.err.Error()
+			m.activePanel = RepoPanel
+			m.commitStep = StepAddOption
+			nextModel, cmd = m, nil
+			break
+		}
+		m.pushOverlay(OverlayInput)
+		m.inputAction = "commit_amend"
+		m.commitStep = StepMessage
+		m.activePanel = CommitWizardPanel
+		m.commitInput.Reset()
+		m.commitInput.Placeholder = "Amended commit message..."
+		m.commitInput.SetValue(msg.message)
+		m.commitInput.CursorEnd()
+		m.statusMsg = "Edit commit message (Tab for conventional prefix)"
+		nextModel, cmd = m, m.commitInput.Focus()
+	case commitShowMsg:
+		if m.isRepoStale(msg.repoPath) {
+			nextModel, cmd = m, nil
+			break
+		}
+		if msg.err != nil {
+			m.statusMsg = "✗ Failed to inspect commit: " + msg.err.Error()
+			nextModel, cmd = m, nil
+			break
+		}
+		m.setDetailView(DetailDiff)
+		m.activePanel = DiffPanel
+		m.diffCommitHash = msg.hash
+		m.files = []domain.FileStatus{{Name: "commit " + msg.hash}}
+		m.fileCursor = 0
+		m.diffFetching = false
+		m.currentDiff = msg.content
+		m.parsedDiff = parseUnifiedDiff(msg.content)
+		m.diffHScroll = 0
+		m.markDiffStale()
+		m.diffViewport.GotoTop()
+		m.statusMsg = "Inspecting commit " + msg.hash
+		nextModel, cmd = m, nil
 	case tea.KeyMsg:
-		if m.showSplash && m.splashReady {
-			m.showSplash = false
+		if m.showSplash && len(m.overlays) == 0 {
+			if m.splashReady {
+				m.showSplash = false
+			}
+			if matchesKey(msg, "ctrl+c") {
+				m.quitting = true
+				m.cancel()
+				nextModel, cmd = m, tea.Quit
+				break
+			}
 			nextModel, cmd = m, nil
 			break
 		}
 		nextModel, cmd = m.routeKey(msg)
+	case tea.FocusMsg:
+		if !m.scanning && !m.showSplash && time.Since(m.lastFocusRefresh) >= 2*time.Second {
+			m.lastFocusRefresh = time.Now()
+			if r := m.selectedRepo(); r != nil {
+				m.invalidateRepoDetail(r.Path)
+				nextModel, cmd = m, tea.Batch(
+					m.refreshStatusCmd(m.cursor, r.Path),
+					m.refreshCachedRepoDetailCmd(m.cursor, r.Path),
+				)
+				break
+			}
+		}
+		nextModel, cmd = m, nil
 	case tea.MouseMsg:
 		nextModel, cmd = m.handleMouse(msg)
 	default:
@@ -132,6 +223,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // innermost open overlay, otherwise the active detail view, otherwise the
 // dashboard itself.
 func (m *Model) routeKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.String() == "ctrl+c" {
+		m.quitting = true
+		m.clearCommandLogs()
+		m.clearSelection()
+		if m.cancel != nil {
+			m.cancel()
+		}
+		return m, tea.Quit
+	}
+
 	if overlay, ok := m.topOverlay(); ok {
 		switch overlay {
 		case OverlayConfirm:
@@ -160,6 +261,12 @@ func (m *Model) routeKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.showRebase() {
 		return m.handleRebaseKeys(msg)
+	}
+	if m.activePanel == CommitWizardPanel {
+		return m.handleCommitWizardKeys(msg)
+	}
+	if m.activePanel == ConfigPanel {
+		return m.handleConfigPanelKeys(msg)
 	}
 	return m.handleNormalKeys(msg)
 }
@@ -199,12 +306,12 @@ func (m *Model) handleResize(msg tea.WindowSizeMsg) (tea.Model, tea.Cmd) {
 		detailContentHeight = 0
 	}
 
-	lpViewportWidth := lpInternalWidth - 1
+	lpViewportWidth := lpInternalWidth - 2
 	if lpViewportWidth < 0 {
 		lpViewportWidth = 0
 	}
 
-	vpViewportWidth := vpInternalWidth - 1
+	vpViewportWidth := vpInternalWidth - 2
 	if vpViewportWidth < 0 {
 		vpViewportWidth = 0
 	}
@@ -243,10 +350,10 @@ func (m *Model) handleResize(msg tea.WindowSizeMsg) (tea.Model, tea.Cmd) {
 			diffPaneWidth = minPanelWidth
 			filePaneWidth = vpInternalWidth - diffPaneWidth - 1
 		}
-		fileViewportWidth = filePaneWidth - 1
-		diffViewportWidth = diffPaneWidth - 1
-		fileListHeight = detailContentHeight - 1
-		diffHeight = detailContentHeight - 1
+		fileViewportWidth = max(filePaneWidth-2, 0)
+		diffViewportWidth = max(diffPaneWidth-2, 0)
+		fileListHeight = max(detailContentHeight-diffFileHeaderGap, 1)
+		diffHeight = max(detailContentHeight-diffFileHeaderGap, 1)
 	}
 	if m.fileViewport.Width() == 0 {
 		m.fileViewport = viewport.New(viewport.WithWidth(fileViewportWidth), viewport.WithHeight(fileListHeight))
@@ -269,7 +376,7 @@ func (m *Model) handleResize(msg tea.WindowSizeMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.showDiff() {
-		m.refreshDiffViewport()
+		m.markDiffStale()
 	}
 
 	m.refreshViewports()
@@ -315,28 +422,58 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 		delta = -1
 	}
 
-	if _, open := m.topOverlay(); open {
+	if overlay, open := m.topOverlay(); open {
+		switch overlay {
+		case OverlayTagFilter:
+			if len(m.availableTags) > 0 {
+				m.tagModalCursor = clamp(m.tagModalCursor+delta, 0, len(m.availableTags)-1)
+			}
+		case OverlayEditorPicker:
+			if len(m.availableEditors) > 0 {
+				m.editorCursor = clamp(m.editorCursor+delta, 0, len(m.availableEditors)-1)
+			}
+		case OverlayStatusFilter:
+			m.filterModalCursor = clamp(m.filterModalCursor+delta, 0, 5)
+		case OverlayPalette:
+			matches := matchPaletteCommands(m.paletteInput.Value())
+			if len(matches) > 0 {
+				m.paletteCursor = clamp(m.paletteCursor+delta, 0, len(matches)-1)
+			}
+		}
+		return m, nil
+	}
+
+	// Full-screen diff viewer: left pane scrolls file list, right pane scrolls diff.
+	if m.showDiff() {
+		if !m.diffHideFiles && msg.X < diffFileListWidth(m.width, m.splitDiff) {
+			return m.moveDiffFile(delta)
+		}
+		if delta < 0 {
+			m.diffViewport.ScrollUp(2)
+		} else {
+			m.diffViewport.ScrollDown(2)
+		}
 		return m, nil
 	}
 
 	// Over the repository list.
-	if msg.X < m.leftPanelWidth() {
+	if !m.isCompactLayout() && msg.X < m.leftPanelWidth() {
 		if m.activePanel != RepoPanel {
 			m.focusRepoPanel()
 		}
 		return m.handleCursorMove(delta)
 	}
 
-	// Over the detail, file or diff panels.
+	// Over the detail, file, diff, rebase, config, or command log panels.
 	if m.activePanel == DiffPanel {
 		if delta < 0 {
-			m.diffViewport.ScrollUp(1)
+			m.diffViewport.ScrollUp(2)
 		} else {
-			m.diffViewport.ScrollDown(1)
+			m.diffViewport.ScrollDown(2)
 		}
 		return m, nil
 	}
-	if m.activePanel == RepoPanel {
+	if m.activePanel == RepoPanel && !m.isCompactLayout() {
 		m.activePanel = LogPanel
 		m.refreshViewports()
 	}

@@ -106,13 +106,15 @@ type pushAllDoneMsg struct {
 }
 
 type commitDoneMsg struct {
-	index  int
-	output string
-	err    error
+	index    int
+	repoPath string
+	output   string
+	err      error
 }
 
 type gitFilesMsg struct {
-	files []domain.FileStatus
+	repoPath string
+	files    []domain.FileStatus
 }
 
 type gitDiffMsg struct {
@@ -123,6 +125,7 @@ type gitDiffMsg struct {
 }
 
 type gitBranchesMsg struct {
+	repoPath string
 	branches []domain.BranchInfo
 }
 
@@ -139,7 +142,8 @@ type stashPopDoneMsg struct {
 }
 
 type gitStashesMsg struct {
-	stashes []domain.StashInfo
+	repoPath string
+	stashes  []domain.StashInfo
 }
 
 type stashApplyDoneMsg struct {
@@ -161,7 +165,8 @@ type stashPopIndexDoneMsg struct {
 }
 
 type stashFilesMsg struct {
-	files []string
+	repoPath string
+	files    []string
 }
 
 type tickMsg time.Time
@@ -190,8 +195,10 @@ type clearStatusMsg struct {
 }
 
 type checkoutBranchDoneMsg struct {
-	index int
-	err   error
+	index    int
+	repoPath string
+	branch   string
+	err      error
 }
 
 type openBrowserMsg struct {
@@ -226,11 +233,13 @@ type mergeDoneMsg struct {
 }
 
 type conflictFilesMsg struct {
-	files []domain.ConflictFile
+	repoPath string
+	files    []domain.ConflictFile
 }
 
 type compactDiffMsg struct {
-	changes []domain.CompactChange
+	repoPath string
+	changes  []domain.CompactChange
 }
 
 type mergetoolDoneMsg struct {
@@ -293,8 +302,9 @@ type exportLogMsg struct {
 }
 
 type rebaseCommitsMsg struct {
-	items []domain.RebaseItem
-	err   error
+	repoPath string
+	items    []domain.RebaseItem
+	err      error
 }
 
 type rebaseDoneMsg struct {
@@ -304,6 +314,29 @@ type rebaseDoneMsg struct {
 }
 
 type worktreePathResolvedMsg struct {
-	branch string
-	path   string
+	repoPath string
+	branch   string
+	path     string
+}
+
+type clipboardCopiedMsg struct {
+	err error
+}
+
+type clipboardPastedMsg struct {
+	text string
+	err  error
+}
+
+type lastCommitMsgLoadedMsg struct {
+	repoPath string
+	message  string
+	err      error
+}
+
+type commitShowMsg struct {
+	repoPath string
+	hash     string
+	content  string
+	err      error
 }

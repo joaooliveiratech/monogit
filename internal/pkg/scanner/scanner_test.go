@@ -203,3 +203,41 @@ func TestScanForReposSkipsConfiguredDirs(t *testing.T) {
 		t.Fatalf("unexpected repo: %+v", repos[0])
 	}
 }
+
+func TestScanForReposDoesNotSkipRootNamedExcluded(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "target")
+	repoDir := filepath.Join(root, "app")
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	repos, err := ScanForRepos(root, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repos) != 1 || repos[0].Name != "app" {
+		t.Fatalf("expected 1 repo named app under excluded root name, got %+v", repos)
+	}
+}
+
+func TestScanForReposFollowsSymlinkedRoot(t *testing.T) {
+	base := t.TempDir()
+	realRoot := filepath.Join(base, "real")
+	repoDir := filepath.Join(realRoot, "svc")
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	linkRoot := filepath.Join(base, "link")
+	if err := os.Symlink(realRoot, linkRoot); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	repos, err := ScanForRepos(linkRoot, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repos) != 1 || repos[0].Name != "svc" {
+		t.Fatalf("expected 1 repo via symlinked root, got %+v", repos)
+	}
+}

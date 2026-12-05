@@ -182,6 +182,11 @@ func TestEveryAdvertisedKeyDoesSomething(t *testing.T) {
 		{"rebase", func(m *Model) { m.setDetailView(DetailRebase); m.activePanel = RebasePanel }},
 		{"config", func(m *Model) { m.activePanel = ConfigPanel }},
 		{"command log", func(m *Model) { m.activePanel = CommandLogPanel }},
+		{"commit wizard", func(m *Model) {
+			m.activePanel = CommitWizardPanel
+			m.commitStep = StepAddOption
+			m.commitWizardCursor = 1
+		}},
 	}
 
 	for _, st := range states {
@@ -246,13 +251,13 @@ func TestEveryAdvertisedKeyDoesSomething(t *testing.T) {
 // snapshotState captures the parts of the model a keystroke is expected to
 // move, so "did anything happen" can be answered without listing every field.
 func snapshotState(m *Model) string {
-	return fmt.Sprintf("%d|%v|%d|%d|%d|%d|%d|%v|%q|%v|%d|%d|%d|%v|%v|%v|%v|%v|%v|%d|%v|%d|%d|%v",
+	return fmt.Sprintf("%d|%v|%d|%d|%d|%d|%d|%v|%q|%v|%d|%d|%d|%v|%v|%v|%v|%v|%v|%d|%v|%d|%d|%d|%v|%v|%v|%d",
 		m.activePanel, m.detailView, m.cursor, m.fileCursor, m.branchCursor,
 		m.stashCursor, m.commandLogCursor, m.overlays, m.statusMsg, m.quitting,
 		m.viewport.YOffset(), m.diffViewport.YOffset(), m.logViewport.YOffset(),
 		m.viewGraph, m.stashFilesFocus, m.confirmModalAction,
 		m.rebaseItems, m.fileSelections, m.configCursor, m.rebaseCursor, m.commitStep,
-		m.conflictCursor, m.stashFileCursor, m.splitDiff)
+		m.commitWizardCursor, m.conflictCursor, m.stashFileCursor, m.splitDiff, m.diffWrap, m.diffHideFiles, m.diffHScroll)
 }
 
 // prepareForKey puts the model in a state where the key has something to do.

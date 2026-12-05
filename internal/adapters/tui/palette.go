@@ -37,23 +37,32 @@ var paletteCommands = []paletteCommand{
 		return m.promptConfirm("Stash changes in all dirty repos?", "Clean repositories will be skipped.", "stash_all")
 	}},
 	{Name: "filter", Args: "all|dirty|behind|ahead|conflicts|tagged", Summary: "filter the repository list", Run: (*Model).paletteFilter},
+	{Name: "sort", Args: "name|status|activity", Summary: "sort the repository list", Run: (*Model).paletteSort},
+	{Name: "show", Args: "<hash>", Summary: "inspect a commit diff in the viewer", Run: (*Model).paletteShowCommit},
 	{Name: "theme", Args: "<name>", Summary: "switch the colour theme", Run: (*Model).paletteTheme},
 	{Name: "relativenumber", Args: "on|off", Summary: "toggle relative line numbers", Run: (*Model).paletteRelativeNumber},
 	{Name: "log", Summary: "open the command log", Run: func(m *Model, _ string) (tea.Model, tea.Cmd) {
-		m.previousPanel = m.activePanel
+		if m.activePanel != CommandLogPanel {
+			m.previousPanel = m.activePanel
+		}
 		m.activePanel = CommandLogPanel
 		m.refreshLogViewport()
 		m.logViewport.GotoBottom()
 		return m, nil
 	}},
 	{Name: "config", Summary: "open the configuration panel", Run: func(m *Model, _ string) (tea.Model, tea.Cmd) {
-		m.previousPanel = m.activePanel
+		if m.activePanel != ConfigPanel {
+			m.previousPanel = m.activePanel
+		}
 		m.activePanel = ConfigPanel
 		m.configCursor = 0
 		m.refreshViewports()
 		return m, nil
 	}},
 	{Name: "help", Summary: "open the shortcut reference", Run: func(m *Model, _ string) (tea.Model, tea.Cmd) {
+		if m.activePanel != HelpPanel {
+			m.previousPanel = m.activePanel
+		}
 		m.pushOverlay(OverlayHelp)
 		m.activePanel = HelpPanel
 		m.helpSearchInput.Reset()
@@ -62,6 +71,11 @@ var paletteCommands = []paletteCommand{
 	}},
 	{Name: "quit", Summary: "leave MonoGit", Run: func(m *Model, _ string) (tea.Model, tea.Cmd) {
 		m.quitting = true
+		m.clearCommandLogs()
+		m.clearSelection()
+		if m.cancel != nil {
+			m.cancel()
+		}
 		return m, tea.Quit
 	}},
 }
@@ -71,10 +85,51 @@ func (m *Model) fetchAllFromPalette() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.statusMsg = "Fetching all..."
+	m.startBulkProgress("Fetching", len(m.repos))
 	for i := range m.repos {
 		m.repos[i].Fetching = true
 	}
 	return m, m.fetchAllCmd()
+}
+
+func (m *Model) paletteShowCommit(arg string) (tea.Model, tea.Cmd) {
+	r := m.selectedRepo()
+	if r == nil {
+		m.statusMsg = "No repository selected"
+		return m, nil
+	}
+	hash := strings.TrimSpace(arg)
+	if hash == "" && m.cachedLastCommit != "" {
+		fields := strings.Fields(m.cachedLastCommit)
+		if len(fields) > 0 && fields[0] != "(no" {
+			hash = fields[0]
+		}
+	}
+	if hash == "" {
+		m.statusMsg = "Usage: :show <commit-hash>"
+		return m, nil
+	}
+	m.statusMsg = "Loading commit " + hash + "..."
+	return m, m.fetchCommitShowCmd(r.Path, hash)
+}
+
+func (m *Model) paletteSort(arg string) (tea.Model, tea.Cmd) {
+	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "", "name", "alpha":
+		m.sortMode = SortByName
+	case "status", "health", "dirty":
+		m.sortMode = SortByStatus
+	case "activity", "recent":
+		m.sortMode = SortByActivity
+	default:
+		m.statusMsg = "Unknown sort mode: " + arg + " (use name, status, or activity)"
+		return m, nil
+	}
+	m.invalidateFilterCache()
+	m.syncCursorToFilter()
+	m.refreshViewports()
+	m.statusMsg = "Sorted repositories by " + m.sortMode.String()
+	return m, nil
 }
 
 func (m *Model) paletteFilter(arg string) (tea.Model, tea.Cmd) {
@@ -86,7 +141,12 @@ func (m *Model) paletteFilter(arg string) (tea.Model, tea.Cmd) {
 		"conflicts": FilterConflicts,
 		"tagged":    FilterTagged,
 	}
-	filter, ok := filters[strings.ToLower(strings.TrimSpace(arg))]
+	trimmed := strings.ToLower(strings.TrimSpace(arg))
+	if trimmed == "" {
+		m.statusMsg = "Usage: :filter all|dirty|behind|ahead|conflicts|tagged"
+		return m, nil
+	}
+	filter, ok := filters[trimmed]
 	if !ok {
 		m.statusMsg = "Unknown filter: " + arg
 		return m, nil
@@ -198,20 +258,57 @@ func (m *Model) runPaletteCommand(line string) (tea.Model, tea.Cmd) {
 
 func (m *Model) renderPalette() string {
 	width := m.width * 2 / 3
-	if width < 40 {
-		width = 40
+	if width < 44 {
+		width = 44
+	}
+	if width > 84 {
+		width = 84
 	}
 	if width > m.width-4 {
 		width = m.width - 4
 	}
+	innerWidth := width - 6
+	if innerWidth < 20 {
+		innerWidth = 20
+	}
 
-	var rows []string
-	for i, c := range matchPaletteCommands(m.paletteInput.Value()) {
+	matches := matchPaletteCommands(m.paletteInput.Value())
+	maxVisible := m.height - 10
+	if maxVisible < 4 {
+		maxVisible = 4
+	}
+	if maxVisible > maxPaletteResults {
+		maxVisible = maxPaletteResults
+	}
+
+	m.paletteScroll = keepCursorVisible(m.paletteScroll, m.paletteCursor, maxVisible, len(matches))
+	hasBar := len(matches) > maxVisible
+	rowWidth := innerWidth
+	if hasBar {
+		rowWidth = innerWidth - 2
+	}
+
+	nameCol := 28
+	if rowWidth < 52 {
+		nameCol = rowWidth / 2
+	}
+	if nameCol < 12 {
+		nameCol = 12
+	}
+	summaryCol := rowWidth - nameCol - 3
+	if summaryCol < 6 {
+		summaryCol = 6
+	}
+
+	end := min(m.paletteScroll+maxVisible, len(matches))
+	rows := make([]string, 0, max(end-m.paletteScroll, 1))
+	for i := m.paletteScroll; i < end; i++ {
+		c := matches[i]
 		name := c.Name
 		if c.Args != "" {
 			name += " " + c.Args
 		}
-		line := padRight(name, 32) + ui.SubtleStyle.Render(c.Summary)
+		line := padRight(truncateRunes(name, nameCol), nameCol) + " " + ui.SubtleStyle.Render(truncateRunes(c.Summary, summaryCol))
 		if i == m.paletteCursor {
 			line = ui.SelectedItemStyle.Render("▶ " + line)
 		} else {
@@ -224,7 +321,30 @@ func (m *Model) renderPalette() string {
 		rows = append(rows, ui.SubtleStyle.Render("  no matching command"))
 	}
 
-	body := m.paletteInput.View() + "\n\n" + strings.Join(rows, "\n")
+	var listBody string
+	if hasBar {
+		listBody = renderScrollbarLines(rows, m.paletteScroll, maxVisible, len(matches), rowWidth, true)
+	} else {
+		listBody = strings.Join(rows, "\n")
+	}
+
+	sep := ui.SubtleStyle.Render(strings.Repeat("─", innerWidth))
+	footer := m.joinFooterKeys(
+		m.fmtKey("enter", "run"),
+		m.fmtKey("tab", "complete"),
+		m.fmtKey("↑↓", "nav"),
+		m.fmtKey("esc", "cancel"),
+	)
+
+	body := lipgloss.JoinVertical(lipgloss.Left,
+		ui.ModalTitleStyle.Render(" Command Palette "),
+		"",
+		m.paletteInput.View(),
+		sep,
+		listBody,
+		"",
+		ui.SubtleStyle.Render(footer),
+	)
 
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -277,10 +397,10 @@ func (m *Model) handlePaletteKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "enter":
-		line := m.paletteInput.Value()
-		// An empty line runs the highlighted command, which is what the list
-		// is for; a typed line is parsed so arguments survive.
-		if strings.TrimSpace(line) == "" && m.paletteCursor < len(matches) {
+		line := strings.TrimSpace(m.paletteInput.Value())
+		// When no arguments were typed, execute the highlighted match so arrow
+		// selection and substring matches work intuitively.
+		if !strings.Contains(line, " ") && m.paletteCursor < len(matches) {
 			line = matches[m.paletteCursor].Name
 		}
 		m.closePalette()

@@ -6,6 +6,9 @@ import (
 	"unicode"
 
 	tea "charm.land/bubbletea/v2"
+
+	"github.com/joaooliveiratech/monogit/internal/pkg/config"
+	"github.com/joaooliveiratech/monogit/internal/pkg/ui"
 )
 
 func (m *Model) promptConfirm(title, detail, action string) (tea.Model, tea.Cmd) {
@@ -25,11 +28,13 @@ func (m *Model) clearConfirmModal() {
 
 func (m *Model) clearPendingActionValues() {
 	m.pendingCommitMessage = ""
+	m.pendingCommitFiles = nil
 	m.pendingBranchName = ""
 	m.pendingTagVersion = ""
 	m.pendingTagMessage = ""
 	m.pendingPattern = ""
 	m.pendingTagName = ""
+	m.pendingCommitHash = ""
 }
 
 func (m *Model) executeConfirmedAction(action string) (tea.Model, tea.Cmd) {
@@ -51,6 +56,7 @@ func (m *Model) executeConfirmedAction(action string) (tea.Model, tea.Cmd) {
 		return m, m.pullRepoCmd(m.cursor, r.Path)
 	case "pull_all":
 		if len(m.repos) > 0 {
+			m.startBulkProgress("Pulling", len(m.repos))
 			for i := range m.repos {
 				if !m.repos[i].IsDirty {
 					m.repos[i].Pulling = true
@@ -72,6 +78,7 @@ func (m *Model) executeConfirmedAction(action string) (tea.Model, tea.Cmd) {
 				}
 			}
 			if anyAhead {
+				m.startBulkProgress("Pushing", len(m.repos))
 				return m, m.pushAllCmd(m.repos)
 			}
 			return m, nil
@@ -99,9 +106,14 @@ func (m *Model) executeConfirmedAction(action string) (tea.Model, tea.Cmd) {
 			msg := m.pendingCommitMessage
 			m.pendingCommitMessage = ""
 			if m.commitMode == CommitModeSelected {
-				selected := m.selectedFiles()
+				selected := m.pendingCommitFiles
+				m.pendingCommitFiles = nil
+				if len(selected) == 0 {
+					selected = m.selectedFiles()
+				}
 				return m, m.commitSelectedCmd(m.cursor, r.Path, selected, msg)
 			}
+			m.pendingCommitFiles = nil
 			return m, m.commitAllCmd(m.cursor, r.Path, msg)
 		}
 	case "cherry_pick":
@@ -135,8 +147,12 @@ func (m *Model) executeConfirmedAction(action string) (tea.Model, tea.Cmd) {
 			return m, m.checkoutBranchCmd(m.cursor, r.Path, val)
 		}
 	case "open_worktree_terminal":
-		if len(m.branches) > 0 && m.branchCursor < len(m.branches) {
-			branch := m.branches[m.branchCursor].Name
+		branch := m.pendingBranchName
+		if branch == "" && len(m.branches) > 0 && m.branchCursor < len(m.branches) {
+			branch = m.branches[m.branchCursor].Name
+		}
+		if branch != "" {
+			m.pendingBranchName = ""
 			m.statusMsg = "Opening terminal at worktree for '" + branch + "'..."
 			return m, m.openWorktreeTerminalCmd(r.Path, branch)
 		}
@@ -147,9 +163,24 @@ func (m *Model) executeConfirmedAction(action string) (tea.Model, tea.Cmd) {
 			r.Merging = true
 			return m, m.mergeCmd(m.cursor, r.Path, branch)
 		}
+	case "commit_amend":
+		msg := m.pendingCommitMessage
+		m.pendingCommitMessage = ""
+		if msg != "" {
+			r.Committing = true
+			m.statusMsg = "Amending commit..."
+			return m, m.commitAmendCmd(m.cursor, r.Path, msg)
+		}
 	case "discard":
 		if len(m.files) > 0 && m.fileCursor < len(m.files) {
 			return m, m.discardChangesCmd(r.Path, m.files[m.fileCursor])
+		}
+	case "stage_hunk":
+		patch := m.pendingHunkPatch
+		m.pendingHunkPatch = ""
+		if patch != "" {
+			m.statusMsg = "Staging hunk..."
+			return m, m.applyHunkPatchCmd(r.Path, patch, true, false)
 		}
 	case "pop_stash":
 		if len(m.stashes) > 0 && m.stashCursor < len(m.stashes) {
@@ -271,13 +302,8 @@ func (m *Model) executeConfirmedAction(action string) (tea.Model, tea.Cmd) {
 func (m *Model) handleConfirmModalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "y", "Y", "enter":
-		if m.confirmModalAction == "delete_branch_options" {
-			m.clearConfirmModal()
-			return m.executeConfirmedAction("delete_branch_local")
-		}
-		if m.confirmModalAction == "delete_branch_worktree" {
-			m.clearConfirmModal()
-			return m.executeConfirmedAction("delete_branch_worktree")
+		if m.confirmModalAction == "delete_branch_options" || m.confirmModalAction == "delete_branch_worktree" {
+			return m, nil
 		}
 		action := m.confirmModalAction
 		m.clearConfirmModal()
@@ -285,6 +311,9 @@ func (m *Model) handleConfirmModalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "l", "L":
 		if m.confirmModalAction == "delete_branch_options" {
+			if len(m.branches) > 0 && m.branchCursor < len(m.branches) && !m.branches[m.branchCursor].IsLocal {
+				return m, nil
+			}
 			m.clearConfirmModal()
 			return m.executeConfirmedAction("delete_branch_local")
 		}
@@ -292,6 +321,9 @@ func (m *Model) handleConfirmModalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "r", "R":
 		if m.confirmModalAction == "delete_branch_options" {
+			if len(m.branches) > 0 && m.branchCursor < len(m.branches) && !m.branches[m.branchCursor].IsRemote {
+				return m, nil
+			}
 			m.clearConfirmModal()
 			return m.executeConfirmedAction("delete_branch_remote")
 		}
@@ -305,8 +337,15 @@ func (m *Model) handleConfirmModalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "n", "N", "esc":
+		action := m.confirmModalAction
 		m.clearConfirmModal()
 		m.clearPendingActionValues()
+		if (action == "commit" || action == "commit_amend") && m.activePanel == CommitWizardPanel {
+			m.activePanel = RepoPanel
+			m.commitStep = StepAddOption
+			m.commitMode = CommitModeAll
+			m.refreshViewports()
+		}
 		return m, nil
 	}
 	return m, nil
@@ -315,20 +354,190 @@ func (m *Model) handleConfirmModalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m *Model) handleEditorModalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "up", "k":
-		m.editorCursor = clamp(m.editorCursor-1, 0, len(m.availableEditors)-1)
+		m.editorCursor = clamp(m.editorCursor-1, 0, max(len(m.availableEditors)-1, 0))
 	case "down", "j":
-		m.editorCursor = clamp(m.editorCursor+1, 0, len(m.availableEditors)-1)
+		m.editorCursor = clamp(m.editorCursor+1, 0, max(len(m.availableEditors)-1, 0))
+	case "ctrl+d", "pgdown":
+		m.editorCursor = clamp(m.editorCursor+5, 0, max(len(m.availableEditors)-1, 0))
+	case "ctrl+u", "pgup":
+		m.editorCursor = clamp(m.editorCursor-5, 0, max(len(m.availableEditors)-1, 0))
+	case "home":
+		m.editorCursor = 0
+	case "end":
+		m.editorCursor = max(len(m.availableEditors)-1, 0)
 	case "enter":
 		m.closeOverlay(OverlayEditorPicker)
+		target := m.pendingEditorTarget
+		m.pendingEditorTarget = ""
 		r := m.selectedRepo()
-		if r != nil && len(m.availableEditors) > 0 {
+		if target == "" && r != nil {
+			target = r.Path
+		}
+		if target != "" && len(m.availableEditors) > 0 {
 			editor := m.availableEditors[m.editorCursor]
-			return m, m.openEditorCmd(r.Path, editor)
+			return m, m.openEditorCmd(target, editor)
 		}
 	case "esc", "q":
+		m.pendingEditorTarget = ""
 		m.closeOverlay(OverlayEditorPicker)
 	}
 	return m, nil
+}
+
+func (m *Model) handleCommitWizardKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "ctrl+c":
+		m.quitting = true
+		m.clearCommandLogs()
+		m.clearSelection()
+		if m.cancel != nil {
+			m.cancel()
+		}
+		return m, tea.Quit
+	case "esc":
+		m.cancelSpecialModes()
+		m.activePanel = RepoPanel
+		m.refreshViewports()
+		return m, nil
+	case "?", "ctrl+p":
+		m.previousPanel = m.activePanel
+		m.pushOverlay(OverlayHelp)
+		m.activePanel = HelpPanel
+		m.helpSearchInput.Reset()
+		m.helpViewport.GotoTop()
+		return m, m.helpSearchInput.Focus()
+	case "up", "k":
+		if m.commitStep == StepAddOption {
+			m.commitWizardCursor = clamp(m.commitWizardCursor-1, 0, 2)
+		}
+	case "down", "j":
+		if m.commitStep == StepAddOption {
+			m.commitWizardCursor = clamp(m.commitWizardCursor+1, 0, 2)
+		}
+	case "a", "A":
+		if m.commitStep == StepAddOption && m.selectedRepo() != nil {
+			return m.executeConfirmedAction("add_all_commit")
+		}
+	case "v", "V":
+		if m.commitStep == StepAddOption && m.selectedRepo() != nil {
+			return m.executeConfirmedAction("prepare_select_files")
+		}
+	case "m", "M":
+		if m.commitStep == StepAddOption {
+			if r := m.selectedRepo(); r != nil {
+				m.statusMsg = "Loading last commit message..."
+				return m, m.fetchLastCommitMessageCmd(r.Path)
+			}
+		}
+	case "enter":
+		if m.commitStep == StepAddOption && m.selectedRepo() != nil {
+			switch m.commitWizardCursor {
+			case 0:
+				return m.executeConfirmedAction("add_all_commit")
+			case 1:
+				return m.executeConfirmedAction("prepare_select_files")
+			case 2:
+				m.statusMsg = "Loading last commit message..."
+				return m, m.fetchLastCommitMessageCmd(m.selectedRepo().Path)
+			}
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) handleConfigPanelKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "ctrl+c":
+		m.quitting = true
+		m.clearCommandLogs()
+		m.clearSelection()
+		if m.cancel != nil {
+			m.cancel()
+		}
+		return m, tea.Quit
+	case "esc", ",":
+		if m.previousPanel != 0 && m.previousPanel != ConfigPanel {
+			m.activePanel = m.previousPanel
+		} else {
+			m.activePanel = RepoPanel
+		}
+		m.refreshViewports()
+		return m, nil
+	case "?", "ctrl+p":
+		m.previousPanel = m.activePanel
+		m.pushOverlay(OverlayHelp)
+		m.activePanel = HelpPanel
+		m.helpSearchInput.Reset()
+		m.helpViewport.GotoTop()
+		return m, m.helpSearchInput.Focus()
+	case "up", "k":
+		return m.handleCursorMove(-1)
+	case "down", "j":
+		return m.handleCursorMove(1)
+	case "ctrl+d", "pgdown":
+		return m.handleCursorMove(5)
+	case "ctrl+u", "pgup":
+		return m.handleCursorMove(-5)
+	case "home":
+		m.configCursor = 0
+		m.refreshViewports()
+		return m, nil
+	case "end":
+		m.configCursor = numConfigOptions - 1
+		m.refreshViewports()
+		return m, nil
+	case "left", "h", "<":
+		switch m.configCursor {
+		case configPanelRatioIdx:
+			m.leftPanelRatio = clampFloat(m.leftPanelRatio-resizeStep, minLeftPanelRatio, maxLeftPanelRatio)
+			m.cfg.LeftPanelRatio = m.leftPanelRatio
+			_, _ = m.handleResize(tea.WindowSizeMsg{Width: m.width, Height: m.height})
+			m.refreshViewports()
+			return m, saveConfigCmd(m.cfg)
+		case configRelativeNumberIdx:
+			m.cfg.RelativeNumber = !m.cfg.RelativeNumber
+			m.refreshViewports()
+			return m, saveConfigCmd(m.cfg)
+		case configThemeIdx:
+			prevTheme := getPrevTheme(m.cfg.Theme)
+			m.cfg.Theme = prevTheme
+			ui.ApplyTheme(prevTheme)
+			m.refreshViewports()
+			return m, saveConfigCmd(m.cfg)
+		}
+	case "right", "l", ">":
+		switch m.configCursor {
+		case configPanelRatioIdx:
+			m.leftPanelRatio = clampFloat(m.leftPanelRatio+resizeStep, minLeftPanelRatio, maxLeftPanelRatio)
+			m.cfg.LeftPanelRatio = m.leftPanelRatio
+			_, _ = m.handleResize(tea.WindowSizeMsg{Width: m.width, Height: m.height})
+			m.refreshViewports()
+			return m, saveConfigCmd(m.cfg)
+		case configRelativeNumberIdx:
+			m.cfg.RelativeNumber = !m.cfg.RelativeNumber
+			m.refreshViewports()
+			return m, saveConfigCmd(m.cfg)
+		case configThemeIdx:
+			nextTheme := getNextTheme(m.cfg.Theme)
+			m.cfg.Theme = nextTheme
+			ui.ApplyTheme(nextTheme)
+			m.refreshViewports()
+			return m, saveConfigCmd(m.cfg)
+		}
+	case "enter", "space", " ":
+		return m.handleEnterKey()
+	}
+	return m, nil
+}
+
+func clampFloat(v, minV, maxV float64) float64 {
+	if v < minV {
+		return minV
+	}
+	if v > maxV {
+		return maxV
+	}
+	return v
 }
 
 func (m *Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -360,9 +569,9 @@ func (m *Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	if m.showStashes() {
+	if m.showStashes() && !m.stashFilesFocus {
 		switch {
-		case matchesSeq(seq, keys.StashPop...) || seq == "enter":
+		case matchesSeq(seq, keys.StashPop...):
 			r := m.selectedRepo()
 			if r != nil && len(m.stashes) > 0 && m.stashCursor < len(m.stashes) {
 				m.pushOverlay(OverlayConfirm)
@@ -396,17 +605,25 @@ func (m *Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case matchesSeq(seq, keys.Quit...):
 		m.clearCommandLogs()
 		m.clearSelection()
+		if m.cancel != nil {
+			m.cancel()
+		}
 		m.quitting = true
 		return m, tea.Quit
 
 	case matchesSeq(seq, keys.Help...) || matchesSeq(seq, keys.HelpAlt...):
 		if m.showHelp() {
 			m.closeOverlay(OverlayHelp)
-			m.activePanel = RepoPanel
+			if m.previousPanel != 0 && m.previousPanel != HelpPanel {
+				m.activePanel = m.previousPanel
+			} else {
+				m.activePanel = RepoPanel
+			}
 			m.helpSearchInput.Blur()
 			m.helpSearchInput.Reset()
 			return m, nil
 		}
+		m.previousPanel = m.activePanel
 		m.pushOverlay(OverlayHelp)
 		m.activePanel = HelpPanel
 		m.helpSearchInput.Reset()
@@ -451,15 +668,10 @@ func (m *Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.refreshViewports()
 			return m, nil
 		}
-		if m.showHelp() {
-			m.closeOverlay(OverlayHelp)
-			m.activePanel = RepoPanel
-			m.refreshViewports()
-			return m, nil
-		}
 		if m.showStashes() && m.stashFilesFocus {
 			m.stashFilesFocus = false
 			m.stashFileCursor = 0
+			m.stashFileScroll = 0
 			m.currentDiff = ""
 			m.diffViewport.SetContent("")
 			m.refreshViewports()
@@ -471,16 +683,6 @@ func (m *Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.syncCursorToFilter()
 			_, _ = m.handleResize(tea.WindowSizeMsg{Width: m.width, Height: m.height})
 			m.refreshViewports()
-			return m, nil
-		}
-		if m.tagAssignModal() {
-			m.closeOverlay(OverlayTagAssign)
-			m.tagEditorRepo = ""
-			if m.previousPanel != 0 {
-				m.activePanel = m.previousPanel
-			} else {
-				m.activePanel = RepoPanel
-			}
 			return m, nil
 		}
 		if m.activePanel == CommandLogPanel {
@@ -502,6 +704,11 @@ func (m *Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// "go back", which is the repository list.
 		if m.activePanel != RepoPanel {
 			m.activePanel = RepoPanel
+			m.refreshViewports()
+			return m, nil
+		}
+		if m.selectionActive {
+			m.clearSelection()
 			m.refreshViewports()
 			return m, nil
 		}
@@ -565,30 +772,6 @@ func (m *Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.refreshViewports()
 		return m, nil
 
-	case m.showHelp() && matchesSeq(seq, keys.Up...):
-		m.helpViewport.ScrollUp(2)
-		return m, nil
-
-	case m.showHelp() && matchesSeq(seq, keys.Down...):
-		m.helpViewport.ScrollDown(2)
-		return m, nil
-
-	case m.showHelp() && matchesSeq(seq, keys.HalfPageDown...):
-		m.helpViewport.ScrollDown(5)
-		return m, nil
-
-	case m.showHelp() && matchesSeq(seq, keys.HalfPageUp...):
-		m.helpViewport.ScrollUp(5)
-		return m, nil
-
-	case m.showHelp() && matchesSeq(seq, keys.Top...):
-		m.helpViewport.GotoTop()
-		return m, nil
-
-	case m.showHelp() && matchesSeq(seq, keys.Bottom...):
-		m.helpViewport.GotoBottom()
-		return m, nil
-
 	case matchesSeq(seq, keys.Palette...):
 		return m.openPalette()
 
@@ -635,10 +818,10 @@ func (m *Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case matchesSeq(seq, keys.SelectAll...) && (m.showFiles() || m.activePanel == CommitWizardPanel):
+	case matchesSeq(seq, keys.SelectAll...) && ((m.showFiles() && m.activePanel != DiffPanel) || m.activePanel == CommitWizardPanel):
 		return m.handleSelectAll()
 
-	case matchesSeq(seq, keys.DeselectAll...) && m.showFiles():
+	case matchesSeq(seq, keys.DeselectAll...) && m.showFiles() && m.activePanel != DiffPanel:
 		m.fileSelections = make(map[int]bool)
 		m.refreshFileViewport()
 		return m, nil
@@ -666,7 +849,16 @@ func (m *Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.confirmModalAction = "delete_branch_worktree"
 		} else {
 			m.confirmModalTitle = "Delete branch '" + branch + "'?"
-			m.confirmModalDetail = "Choose `l` for the local branch or `r` for the remote branch."
+			switch {
+			case b.IsLocal && b.IsRemote:
+				m.confirmModalDetail = "Choose `l` for the local branch or `r` for the remote branch."
+			case b.IsLocal:
+				m.confirmModalDetail = "Choose `l` to delete the local branch, or `esc` to cancel."
+			case b.IsRemote:
+				m.confirmModalDetail = "Choose `r` to delete the remote branch, or `esc` to cancel."
+			default:
+				m.confirmModalDetail = "Choose `l` for the local branch or `r` for the remote branch."
+			}
 			m.confirmModalAction = "delete_branch_options"
 		}
 		return m, nil
@@ -731,11 +923,21 @@ func (m *Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case matchesSeq(seq, keys.Commit...):
 		r := m.selectedRepo()
 		if r != nil {
+			if m.showFiles() {
+				if selected := m.selectedFiles(); len(selected) > 0 {
+					m.pendingCommitFiles = selected
+					m.commitMode = CommitModeSelected
+					m.commitStep = StepMessage
+					m.setDetailView(DetailLog)
+					return m, func() tea.Msg { return nextStepMsg{} }
+				}
+			}
 			m.commitStep = StepAddOption
 			m.commitMode = CommitModeAll
+			m.commitWizardCursor = 0
 			m.setDetailView(DetailLog)
 			m.activePanel = CommitWizardPanel
-			m.statusMsg = "Commit: [a] Add All, [v] Select Files"
+			m.statusMsg = "Commit: [a] Add All, [v] Select Files, [m] Amend"
 			return m, nil
 		}
 		return m, nil
@@ -853,8 +1055,19 @@ func (m *Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case matchesSeq(seq, keys.Undo...):
 		r := m.selectedRepo()
-		if r != nil && m.activePanel == LogPanel {
+		if r != nil && m.activePanel == LogPanel && m.detailView == DetailLog {
 			return m.promptConfirm("Undo last commit?", "This will perform a soft reset of HEAD~1.", "undo")
+		}
+		return m, nil
+
+	case seq == "i":
+		r := m.selectedRepo()
+		if r != nil && m.activePanel == LogPanel && m.detailView == DetailLog && m.cachedLastCommit != "" {
+			fields := strings.Fields(m.cachedLastCommit)
+			if len(fields) > 0 && fields[0] != "(no" {
+				m.statusMsg = "Loading commit " + fields[0] + "..."
+				return m, m.fetchCommitShowCmd(r.Path, fields[0])
+			}
 		}
 		return m, nil
 
@@ -871,6 +1084,7 @@ func (m *Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case matchesSeq(seq, keys.FetchAll...):
 		if len(m.repos) > 0 {
 			m.statusMsg = "Fetching all..."
+			m.startBulkProgress("Fetching", len(m.repos))
 			for i := range m.repos {
 				m.repos[i].Fetching = true
 			}
@@ -923,6 +1137,9 @@ func (m *Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					m.compactFetching = true
 					return m, m.fetchCompactDiffCmd(r.Path, m.files[m.fileCursor])
 				}
+			} else {
+				m.diffViewport.SetContent(m.renderBeautifiedDiff(m.currentDiff))
+				m.diffViewport.GotoTop()
 			}
 			m.refreshViewports()
 		}
@@ -931,6 +1148,7 @@ func (m *Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case matchesSeq(seq, keys.OpenEditor...):
 		r := m.selectedRepo()
 		if r != nil {
+			m.pendingEditorTarget = ""
 			m.statusMsg = "Scanning for editors..."
 			return m, m.scanEditorsCmd()
 		}
@@ -1015,6 +1233,30 @@ func (m *Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	return m, nil
 }
+var conventionalPrefixes = []string{
+	"feat: ",
+	"fix: ",
+	"refactor: ",
+	"docs: ",
+	"test: ",
+	"chore: ",
+}
+
+func (m *Model) cycleConventionalPrefix() {
+	val := m.commitInput.Value()
+	nextIdx := 0
+	body := val
+	for i, p := range conventionalPrefixes {
+		if strings.HasPrefix(val, p) {
+			nextIdx = (i + 1) % len(conventionalPrefixes)
+			body = strings.TrimPrefix(val, p)
+			break
+		}
+	}
+	m.commitInput.SetValue(conventionalPrefixes[nextIdx] + body)
+	m.commitInput.CursorEnd()
+}
+
 func (m *Model) handleInputKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if isMouse, _, _ := parseLeakedMouseSeq(msg.String()); isMouse {
 		return m, nil
@@ -1022,6 +1264,11 @@ func (m *Model) handleInputKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "ctrl+v":
 		return m.pasteClipboard()
+	case "tab":
+		if m.inputAction == "commit" || m.inputAction == "commit_amend" {
+			m.cycleConventionalPrefix()
+			return m, nil
+		}
 	case "esc":
 		if m.inputAction == "new_tag" && m.tagAssignModal() {
 			m.closeOverlay(OverlayInput)
@@ -1030,24 +1277,33 @@ func (m *Model) handleInputKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.statusMsg = ""
 			return m, nil
 		}
+		action := m.inputAction
 		m.closeOverlay(OverlayInput)
 		m.commitInput.Reset()
+		m.commitInput.Placeholder = "Commit message..."
 		m.statusMsg = ""
-		m.pendingCommitMessage = ""
-		m.pendingBranchName = ""
-		m.pendingTagVersion = ""
-		m.pendingTagMessage = ""
-		m.pendingPattern = ""
+		m.clearPendingActionValues()
+		if (action == "commit" || action == "commit_amend") && m.activePanel == CommitWizardPanel {
+			m.activePanel = RepoPanel
+			m.commitStep = StepAddOption
+			m.commitMode = CommitModeAll
+			m.refreshViewports()
+		}
 		return m, nil
 	case "enter":
 		val := m.commitInput.Value()
-		if val == "" {
+		if strings.TrimSpace(val) == "" {
 			m.statusMsg = "Input cannot be empty"
 			return m, nil
 		}
 		if m.inputAction == "config_edit_merge_tool" {
+			tool := strings.TrimSpace(val)
+			if !config.IsValidToolName(tool) {
+				m.statusMsg = "Invalid merge tool name (letters, digits, ., _, - only)"
+				return m, nil
+			}
 			m.closeOverlay(OverlayInput)
-			m.cfg.MergeTool = strings.TrimSpace(val)
+			m.cfg.MergeTool = tool
 			m.commitInput.Reset()
 			m.statusMsg = "Merge tool updated"
 			return m, saveConfigCmd(m.cfg)
@@ -1070,11 +1326,24 @@ func (m *Model) handleInputKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if r == nil {
 			return m, nil
 		}
+		if m.inputAction == "diff_search" {
+			m.closeOverlay(OverlayInput)
+			m.diffSearchQuery = strings.TrimSpace(val)
+			m.commitInput.Reset()
+			m.commitInput.Placeholder = "Commit message..."
+			m.jumpDiffSearch(1)
+			return m, nil
+		}
 		if m.inputAction == "commit" {
 			m.closeOverlay(OverlayInput)
 			m.pendingCommitMessage = val
 			m.commitInput.Reset()
 			return m.promptConfirm("Commit changes?", "This will create a commit with the message you entered.", "commit")
+		} else if m.inputAction == "commit_amend" {
+			m.closeOverlay(OverlayInput)
+			m.pendingCommitMessage = val
+			m.commitInput.Reset()
+			return m.promptConfirm("Amend last commit?", "This will rewrite HEAD with the updated message (git commit --amend).", "commit_amend")
 		} else if m.inputAction == "pattern_stage" {
 			m.closeOverlay(OverlayInput)
 			m.pendingPattern = val
@@ -1082,7 +1351,7 @@ func (m *Model) handleInputKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m.promptConfirm("Stage by pattern?", "This will stage files that match the pattern.", "stage_pattern")
 		} else if m.inputAction == "create_branch" {
 			for _, b := range m.branches {
-				if b.Name == val && !b.IsRemote {
+				if b.Name == val && b.IsLocal {
 					m.statusMsg = "Branch '" + val + "' already exists locally!"
 					return m, nil
 				}
@@ -1197,13 +1466,28 @@ func (m *Model) handleRebaseKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.rebaseCursor = clamp(m.rebaseCursor-1, 0, len(m.rebaseItems)-1)
 	case "down", "j":
 		m.rebaseCursor = clamp(m.rebaseCursor+1, 0, len(m.rebaseItems)-1)
+	case "ctrl+d", "pgdown":
+		m.rebaseCursor = clamp(m.rebaseCursor+5, 0, len(m.rebaseItems)-1)
+	case "ctrl+u", "pgup":
+		m.rebaseCursor = clamp(m.rebaseCursor-5, 0, len(m.rebaseItems)-1)
+	case "home", "g":
+		m.rebaseCursor = 0
+	case "end", "G":
+		m.rebaseCursor = len(m.rebaseItems) - 1
+	case "?", "ctrl+p":
+		m.previousPanel = m.activePanel
+		m.pushOverlay(OverlayHelp)
+		m.activePanel = HelpPanel
+		m.helpSearchInput.Reset()
+		m.helpViewport.GotoTop()
+		return m, m.helpSearchInput.Focus()
 	case "p", "P":
 		m.rebaseItems[m.rebaseCursor].Action = "pick"
 	case "s", "S":
 		m.rebaseItems[m.rebaseCursor].Action = "squash"
 	case "f", "F":
 		m.rebaseItems[m.rebaseCursor].Action = "fixup"
-	case "r":
+	case "r", "R":
 		m.rebaseItems[m.rebaseCursor].Action = "reword"
 	case "d", "D":
 		m.rebaseItems[m.rebaseCursor].Action = "drop"
@@ -1312,7 +1596,11 @@ func (m *Model) handleHelpKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.closeOverlay(OverlayHelp)
 		m.helpSearchInput.Blur()
-		m.activePanel = RepoPanel
+		if m.previousPanel != 0 && m.previousPanel != HelpPanel {
+			m.activePanel = m.previousPanel
+		} else {
+			m.activePanel = RepoPanel
+		}
 		m.refreshViewports()
 		return m, nil
 
@@ -1320,7 +1608,11 @@ func (m *Model) handleHelpKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.closeOverlay(OverlayHelp)
 		m.helpSearchInput.Reset()
 		m.helpSearchInput.Blur()
-		m.activePanel = RepoPanel
+		if m.previousPanel != 0 && m.previousPanel != HelpPanel {
+			m.activePanel = m.previousPanel
+		} else {
+			m.activePanel = RepoPanel
+		}
 		m.refreshViewports()
 		return m, nil
 

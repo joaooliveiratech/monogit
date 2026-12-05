@@ -4,7 +4,19 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 )
+
+var mergeToolNameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+
+// IsValidToolName reports whether name is empty (use git default) or a safe
+// mergetool identifier without shell metacharacters or path separators.
+func IsValidToolName(name string) bool {
+	if name == "" {
+		return true
+	}
+	return len(name) <= 64 && mergeToolNameRe.MatchString(name)
+}
 
 type Config struct {
 	LeftPanelRatio float64             `json:"left_panel_ratio"`
@@ -63,6 +75,9 @@ func LoadConfig() Config {
 	}
 	if cfg.Theme == "" {
 		cfg.Theme = defaultConfig.Theme
+	}
+	if !IsValidToolName(cfg.MergeTool) {
+		cfg.MergeTool = ""
 	}
 	return cfg
 }

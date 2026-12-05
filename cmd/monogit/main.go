@@ -25,9 +25,6 @@ var (
 func main() {
 	tui.Version = version
 
-	logging.Init()
-	defer logging.Close()
-
 	rootPath := flag.String("path", ".", "Root directory to scan for Git repos")
 	interval := flag.Duration("interval", 5*time.Minute, "Auto-fetch interval (e.g. 5m, 10m, 1h)")
 	showVersion := flag.Bool("version", false, "Show version information")
@@ -49,6 +46,14 @@ func main() {
 		return
 	}
 
+	logging.Init()
+	defer logging.Close()
+
+	fetchInterval := *interval
+	if fetchInterval <= 0 {
+		fetchInterval = 5 * time.Minute
+	}
+
 	cfg := config.LoadConfig()
 	git.SetConcurrency(cfg.Concurrency)
 
@@ -58,7 +63,7 @@ func main() {
 	gitAdapter := git.NewGitCLIAdapterWithContext(ctx)
 	gitUseCase := usecase.NewGitUseCase(gitAdapter)
 
-	m := tui.NewModel(*rootPath, *interval, gitUseCase)
+	m := tui.NewModel(*rootPath, fetchInterval, gitUseCase)
 	p := tea.NewProgram(&m, tea.WithContext(ctx))
 
 	if _, err := p.Run(); err != nil {
@@ -69,6 +74,8 @@ func main() {
 	logging.Info("program exited normally")
 }
 
+const maxRebaseTodoBytes = 1 * 1024 * 1024
+
 // installRebaseTodo copies a prepared todo file over the todo file Git passes as
 // the final argument. Git invokes GIT_SEQUENCE_EDITOR through a shell, so this
 // indirection keeps every user-controlled value out of that shell command.
@@ -77,6 +84,23 @@ func installRebaseTodo(source string, args []string) error {
 		return fmt.Errorf("rebase-todo: missing destination file")
 	}
 	destination := args[len(args)-1]
+
+	srcInfo, err := os.Lstat(source)
+	if err != nil {
+		return fmt.Errorf("rebase-todo: inspect prepared todo: %w", err)
+	}
+	if srcInfo.Mode()&os.ModeSymlink != 0 || !srcInfo.Mode().IsRegular() {
+		return fmt.Errorf("rebase-todo: refusing non-regular source file")
+	}
+	if srcInfo.Size() > maxRebaseTodoBytes {
+		return fmt.Errorf("rebase-todo: source file exceeds size limit")
+	}
+
+	if dstInfo, err := os.Lstat(destination); err == nil {
+		if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.Mode().IsRegular() {
+			return fmt.Errorf("rebase-todo: refusing non-regular destination file")
+		}
+	}
 
 	data, err := os.ReadFile(source)
 	if err != nil {
