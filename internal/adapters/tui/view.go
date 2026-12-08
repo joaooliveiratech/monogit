@@ -47,11 +47,11 @@ func (m *Model) render() string {
 		return m.renderCenteredModal(m.renderCommitWizardModal())
 	}
 
-	m.syncViewports()
-
 	if m.showDiff() {
 		return m.renderDiffScreen()
 	}
+
+	m.syncViewports()
 
 	header := m.renderHeader()
 	footer := m.renderFooter()

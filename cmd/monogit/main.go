@@ -63,7 +63,7 @@ func main() {
 	gitAdapter := git.NewGitCLIAdapterWithContext(ctx)
 	gitUseCase := usecase.NewGitUseCase(gitAdapter)
 
-	m := tui.NewModel(*rootPath, fetchInterval, gitUseCase)
+	m := tui.NewModelWithConfig(*rootPath, fetchInterval, gitUseCase, cfg)
 	p := tea.NewProgram(&m, tea.WithContext(ctx))
 
 	if _, err := p.Run(); err != nil {

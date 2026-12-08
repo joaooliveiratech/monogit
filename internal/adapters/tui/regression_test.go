@@ -850,3 +850,62 @@ func TestConfigPanelRatioBoundsAndTagCacheInvalidation(t *testing.T) {
 		t.Fatalf("expected 0 tagged repos after removeTagFromRepo, got %d", len(m.filteredRepos()))
 	}
 }
+
+func TestIdleSpinnerStopsTickingForBatterySavings(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.scanning = false
+	m.detailLoading = false
+	m.spinnerActive = true
+
+	// When idle, spinnerTickMsg must stop ticking (nil cmd) and mark spinnerActive=false.
+	_, cmd := m.Update(spinnerTickMsg{})
+	if cmd != nil {
+		t.Fatalf("expected nil cmd when idle on spinnerTickMsg, got non-nil cmd")
+	}
+	if m.spinnerActive {
+		t.Fatal("expected spinnerActive=false when idle")
+	}
+
+	// When an async operation starts, Update must automatically restart the spinner.
+	m.repos = []domain.Repository{{Name: "app", Path: "/tmp/app"}}
+	m.invalidateFilterCache()
+	m.repos[0].Fetching = true
+	_, cmd = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	if !m.spinnerActive || cmd == nil {
+		t.Fatalf("expected spinner to restart when busy (spinnerActive=%v, cmd=%v)", m.spinnerActive, cmd != nil)
+	}
+}
+
+func TestStashActionsWorkWhenStashFilesFocused(t *testing.T) {
+	m := NewModel("/tmp", 0, nil)
+	m.showSplash = false
+	m.scanning = false
+	m.repos = []domain.Repository{{Name: "app", Path: "/tmp/app"}}
+	m.invalidateFilterCache()
+	m.setDetailView(DetailStashes)
+	m.activePanel = LogPanel
+	m.stashes = []domain.StashInfo{{Index: 0, Message: "On main: MonoGit Stash"}}
+	m.stashFiles = []string{"a.txt"}
+	m.stashFilesFocus = true
+
+	// Pressing 'p' while focused on stash files must prompt to Pop stash, NOT Pull!
+	m.routeKey(keyPress("p"))
+	if !m.showConfirmModal() || m.confirmModalAction != "pop_stash" {
+		t.Fatalf("pressing p in stashFilesFocus got modal=%v action=%q, want pop_stash", m.showConfirmModal(), m.confirmModalAction)
+	}
+	m.clearConfirmModal()
+
+	// Pressing 'a' must prompt to Apply stash.
+	m.routeKey(keyPress("a"))
+	if !m.showConfirmModal() || m.confirmModalAction != "apply_stash" {
+		t.Fatalf("pressing a in stashFilesFocus got modal=%v action=%q, want apply_stash", m.showConfirmModal(), m.confirmModalAction)
+	}
+	m.clearConfirmModal()
+
+	// Pressing 'd' must prompt to Drop stash, NOT open Diff viewer.
+	m.routeKey(keyPress("d"))
+	if !m.showConfirmModal() || m.confirmModalAction != "drop_stash" {
+		t.Fatalf("pressing d in stashFilesFocus got modal=%v action=%q, want drop_stash", m.showConfirmModal(), m.confirmModalAction)
+	}
+}

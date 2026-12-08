@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/joaooliveiratech/monogit/internal/pkg/ui"
 )
@@ -82,7 +83,7 @@ func overlayAt(line, replacement string, column, width int) string {
 
 	// Truncating styled text by rune index would cut ANSI sequences in half, so
 	// rebuild the row from the truncated prefix instead.
-	prefix := truncateRunes(stripANSI(line), column)
+	prefix := truncateRunes(ansi.Strip(line), column)
 	prefixWidth := lipgloss.Width(prefix)
 	if prefixWidth < column {
 		prefix += strings.Repeat(" ", column-prefixWidth)
@@ -92,25 +93,4 @@ func overlayAt(line, replacement string, column, width int) string {
 		return line
 	}
 	return result
-}
-
-// stripANSI removes SGR escape sequences so a styled line can be measured and
-// cut by visible characters.
-func stripANSI(s string) string {
-	var sb strings.Builder
-	sb.Grow(len(s))
-	inEscape := false
-	for _, r := range s {
-		switch {
-		case inEscape:
-			if r == 'm' {
-				inEscape = false
-			}
-		case r == '\x1b':
-			inEscape = true
-		default:
-			sb.WriteRune(r)
-		}
-	}
-	return sb.String()
 }

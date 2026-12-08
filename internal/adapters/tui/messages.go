@@ -19,17 +19,18 @@ type repoScannedMsg struct{ repos []domain.Repository }
 type startupReposMsg struct{ repos []domain.Repository }
 
 type repoStatusMsg struct {
-	index       int
-	branch      string
-	ahead       int
-	behind      int
-	dirty       bool
-	modified    int
-	untracked   int
-	detached    bool
-	hasUpstream bool
-	refresh     bool
-	err         error
+	index        int
+	branch       string
+	ahead        int
+	behind       int
+	dirty        bool
+	modified     int
+	untracked    int
+	detached     bool
+	hasUpstream  bool
+	hasConflicts bool
+	refresh      bool
+	err          error
 }
 
 type repoDetailMsg struct {
@@ -49,7 +50,6 @@ type repoDetailMsg struct {
 	lastCommit     string
 	log            string
 	graph          bool
-	needsLog       bool
 	err            error
 }
 
@@ -130,15 +130,10 @@ type gitBranchesMsg struct {
 }
 
 type stashDoneMsg struct {
-	index  int
-	output string
-	err    error
-}
-
-type stashPopDoneMsg struct {
-	index  int
-	output string
-	err    error
+	index    int
+	repoPath string
+	output   string
+	err      error
 }
 
 type gitStashesMsg struct {
@@ -147,21 +142,24 @@ type gitStashesMsg struct {
 }
 
 type stashApplyDoneMsg struct {
-	index  int
-	output string
-	err    error
+	index    int
+	repoPath string
+	output   string
+	err      error
 }
 
 type stashDropDoneMsg struct {
-	index  int
-	output string
-	err    error
+	index    int
+	repoPath string
+	output   string
+	err      error
 }
 
 type stashPopIndexDoneMsg struct {
-	index  int
-	output string
-	err    error
+	index    int
+	repoPath string
+	output   string
+	err      error
 }
 
 type stashFilesMsg struct {

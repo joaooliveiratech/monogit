@@ -15,6 +15,8 @@
 
 ![MonoGit Demo](img/demo.gif)
 
+<sub>Live walkthrough on a mock workspace: multi-repo dashboard & commit graph → full-screen split/unified diff viewer → branch manager → stash inspection (including untracked files) & pop confirmation → command palette (<code>:filter dirty</code>) → shortcuts reference.</sub>
+
 Built with [Bubble Tea](https://github.com/charmbracelet/bubbletea), [Lip Gloss](https://github.com/charmbracelet/lipgloss), and [Bubbles](https://github.com/charmbracelet/bubbles).
 
 ---
@@ -59,8 +61,9 @@ Quickly look up all global and contextual keybindings with live filtering and cl
 - **Deploy Tags**: Create annotated tags and deploy them to remote repositories with a simple interactive wizard (shortcut `t`).
 - **Branch & Worktree Management**: List, create, checkout, merge, and delete branches. Spot branches checked out in other worktrees via the cyan highlight and `WT` badge. Press `enter` on a worktree branch to open a new terminal at that path, or `d` to remove the worktree and delete the branch atomically.
 - **External Integration**: Instantly open any repository in your favorite **Editor** (VS Code, Cursor, Zed, Vim, etc.) or **Browser** (GitHub, GitLab, etc.).
-- **Stash Support**: Full stash management panel with pop, apply, drop, and file inspection.
+- **Stash Support**: Full stash management panel with pop, apply, drop, and per-file diff inspection (including untracked files saved with `-u`), with safe confirmation modals and live status refresh.
 - **Commit History & Graphs**: Toggle between a simple commit log and a visual commit graph.
+- **Low-Resource & Battery-Friendly**: Event-driven rendering with zero idle polling wakeups, cached Git environment/filter state, and bounded parallel subprocesses.
 - **Security First**: Built with Go's `exec.Command` with individual arguments to ensure zero shell injection vectors, no telemetry, and restrictive local config permissions.
 - **Command Log**: A dedicated panel to inspect a temporary in-memory history and raw output of every executed Git command.
 - **Tokyo Night Theme**: A beautiful, dark theme crafted with Lip Gloss for maximum readability.

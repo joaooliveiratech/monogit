@@ -71,15 +71,16 @@ func (m Model) refreshStatusCmd(index int, path string) tea.Cmd {
 		}
 
 		return repoStatusMsg{
-			index:       index,
-			branch:      repo.Branch,
-			ahead:       repo.Ahead,
-			behind:      repo.Behind,
-			dirty:       repo.IsDirty,
-			modified:    repo.ModifiedCount,
-			untracked:   repo.UntrackedCount,
-			detached:    repo.IsDetached,
-			hasUpstream: repo.HasUpstream,
+			index:        index,
+			branch:       repo.Branch,
+			ahead:        repo.Ahead,
+			behind:       repo.Behind,
+			dirty:        repo.IsDirty,
+			modified:     repo.ModifiedCount,
+			untracked:    repo.UntrackedCount,
+			detached:     repo.IsDetached,
+			hasUpstream:  repo.HasUpstream,
+			hasConflicts: repo.HasConflicts,
 		}
 	}
 }
@@ -470,15 +471,7 @@ func tickCmd(interval time.Duration) tea.Cmd {
 }
 
 func spinnerTickCmd() tea.Cmd {
-	return spinnerTickCmdFor(true)
-}
-
-func spinnerTickCmdFor(busy bool) tea.Cmd {
-	interval := idleTickInterval
-	if busy {
-		interval = spinnerTickInterval
-	}
-	return tea.Tick(interval, func(t time.Time) tea.Msg {
+	return tea.Tick(spinnerTickInterval, func(t time.Time) tea.Msg {
 		return spinnerTickMsg{}
 	})
 }
@@ -520,14 +513,7 @@ func (m Model) fetchBranchesCmd(repoPath string) tea.Cmd {
 func (m Model) stashCmd(index int, repoPath string) tea.Cmd {
 	return func() tea.Msg {
 		out, err := m.gitUC.Stash(repoPath, "MonoGit Stash")
-		return stashDoneMsg{index, out, err}
-	}
-}
-
-func (m Model) stashPopCmd(index int, repoPath string) tea.Cmd {
-	return func() tea.Msg {
-		out, err := m.gitUC.StashPop(repoPath)
-		return stashPopDoneMsg{index, out, err}
+		return stashDoneMsg{index: index, repoPath: repoPath, output: out, err: err}
 	}
 }
 
@@ -544,14 +530,14 @@ func (m Model) fetchStashesCmd(repoPath string) tea.Cmd {
 func (m Model) stashApplyCmd(index int, repoPath string, stashIndex int) tea.Cmd {
 	return func() tea.Msg {
 		out, err := m.gitUC.ApplyStash(repoPath, stashIndex)
-		return stashApplyDoneMsg{index, out, err}
+		return stashApplyDoneMsg{index: index, repoPath: repoPath, output: out, err: err}
 	}
 }
 
 func (m Model) stashDropCmd(index int, repoPath string, stashIndex int) tea.Cmd {
 	return func() tea.Msg {
 		out, err := m.gitUC.DropStash(repoPath, stashIndex)
-		return stashDropDoneMsg{index, out, err}
+		return stashDropDoneMsg{index: index, repoPath: repoPath, output: out, err: err}
 	}
 }
 
@@ -571,7 +557,7 @@ func (m Model) fetchStashFilesCmd(repoPath string, stashIndex int) tea.Cmd {
 func (m Model) stashPopIndexCmd(index int, repoPath string, stashIndex int) tea.Cmd {
 	return func() tea.Msg {
 		out, err := m.gitUC.PopStash(repoPath, stashIndex)
-		return stashPopIndexDoneMsg{index, out, err}
+		return stashPopIndexDoneMsg{index: index, repoPath: repoPath, output: out, err: err}
 	}
 }
 

@@ -3,7 +3,6 @@ package tui
 import (
 	"context"
 	"errors"
-	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -68,7 +67,6 @@ const (
 
 	statusClearDuration = 3 * time.Second
 	spinnerTickInterval = 80 * time.Millisecond
-	idleTickInterval    = 750 * time.Millisecond
 	splashTickInterval  = 90 * time.Millisecond
 
 	// wheelDebounce throttles trackpads that emit wheel events far faster than
@@ -404,8 +402,9 @@ type Model struct {
 	viewport     viewport.Model
 	repoViewport viewport.Model
 	fileViewport viewport.Model
-	diffViewport viewport.Model
-	spinnerFrame int
+	diffViewport  viewport.Model
+	spinnerFrame  int
+	spinnerActive bool
 
 	commitStep         CommitStep
 	commitMode         CommitMode
@@ -500,8 +499,9 @@ type Model struct {
 	repoIndexCache map[string]int
 
 	// filteredReposCache avoids re-filtering m.repos on every keypress.
-	filteredReposCache    []domain.Repository
-	filteredReposCacheKey string
+	filteredReposCache       []domain.Repository
+	filteredReposValid       bool
+	filteredReposSearchQuery string
 
 	healthCache workspaceHealthStats
 }
@@ -530,12 +530,15 @@ func newTextInput(placeholder, prompt string, charLimit, width int) textinput.Mo
 }
 
 func NewModel(rootPath string, fetchInterval time.Duration, gitUC domain.RepositoryOperator) Model {
+	return NewModelWithConfig(rootPath, fetchInterval, gitUC, config.LoadConfig())
+}
+
+func NewModelWithConfig(rootPath string, fetchInterval time.Duration, gitUC domain.RepositoryOperator, cfg config.Config) Model {
 	ti := newTextInput("Commit message...", "", commitCharLimit, commitInputWidth)
 	si := newTextInput("Filter repos...", "", searchCharLimit, searchInputWidth)
 	pi := newTextInput("command", ":", paletteCharLimit, paletteInputWidth)
 	hi := newTextInput("Type to filter shortcuts...", "🔍 ", helpSearchCharLimit, helpSearchWidth)
 
-	cfg := config.LoadConfig()
 	ui.ApplyTheme(cfg.Theme)
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -551,6 +554,7 @@ func NewModel(rootPath string, fetchInterval time.Duration, gitUC domain.Reposit
 		helpSearchInput:    hi,
 		paletteInput:       pi,
 		spinnerFrame:       0,
+		spinnerActive:      true,
 		showSplash:         true,
 		splashStartedAt:    time.Now(),
 		viewGraph:          true,
@@ -576,6 +580,7 @@ func NewModel(rootPath string, fetchInterval time.Duration, gitUC domain.Reposit
 }
 
 func (m *Model) Init() tea.Cmd {
+	m.spinnerActive = true
 	return tea.Batch(
 		m.loadStartupReposCmd(m.rootPath),
 		m.scanReposCmd(m.rootPath),
@@ -678,11 +683,11 @@ func (m *Model) clearBulkProgress() {
 }
 
 func (m Model) isBusy() bool {
-	if m.diffFetching || m.scanning {
+	if m.diffFetching || m.scanning || m.detailLoading || m.rebaseFetching || m.compactFetching || m.fetchingAll {
 		return true
 	}
 	for _, r := range m.repos {
-		if r.Fetching || r.Pulling || r.Pushing || r.Stashing || r.Committing || r.CheckingOut || r.Tagging {
+		if r.Fetching || r.Pulling || r.Pushing || r.Stashing || r.Committing || r.CheckingOut || r.Merging || r.Tagging {
 			return true
 		}
 	}
@@ -714,21 +719,18 @@ func (m *Model) cancelSpecialModes() {
 }
 
 // invalidateFilterCache clears the filteredRepos cache. Call this whenever
-// m.repos, m.tagFilter, m.tagFilterActive, m.statusFilter, or m.searchQuery changes.
+// m.repos, m.tagFilter, m.tagFilterActive, m.statusFilter, m.sortMode, or m.searchQuery changes.
 func (m *Model) invalidateFilterCache() {
 	m.filteredReposCache = nil
-	m.filteredReposCacheKey = ""
+	m.filteredReposValid = false
+	m.filteredReposSearchQuery = ""
 	m.repoIndexCache = nil
 	m.healthCache.valid = false
 }
 
 func (m *Model) filteredRepos() []domain.Repository {
-	// Build a cheap cache key from filter & sort state.
-	cacheKey := fmt.Sprintf("%d:%d:%s:\x00%s", m.statusFilter, m.sortMode, m.searchFilterQuery(), strings.Join(m.tagFilter, "\x01"))
-	if m.tagFilterActive {
-		cacheKey = "active:" + cacheKey
-	}
-	if m.filteredReposCacheKey == cacheKey && m.filteredReposCache != nil {
+	query := m.searchFilterQuery()
+	if m.filteredReposValid && m.filteredReposSearchQuery == query {
 		return m.filteredReposCache
 	}
 
@@ -780,7 +782,7 @@ func (m *Model) filteredRepos() []domain.Repository {
 		repos = filtered
 	}
 
-	if query := m.searchFilterQuery(); query != "" {
+	if query != "" {
 		var filtered []domain.Repository
 		for _, r := range repos {
 			if fuzzyMatch(query, r.Name) {
@@ -816,7 +818,8 @@ func (m *Model) filteredRepos() []domain.Repository {
 	}
 
 	m.filteredReposCache = repos
-	m.filteredReposCacheKey = cacheKey
+	m.filteredReposValid = true
+	m.filteredReposSearchQuery = query
 	return repos
 }
 

@@ -1,6 +1,10 @@
 package git
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -87,5 +91,78 @@ func TestParseRepositorySnapshotStatusConsumesRenameOrigPath(t *testing.T) {
 	}
 	if snap.ModifiedCount != 2 {
 		t.Errorf("modifiedCount = %d, want 2", snap.ModifiedCount)
+	}
+}
+
+func TestStashFilesAndDiffIncludeUntrackedAndPopRestores(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	dir := t.TempDir()
+
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	run("init")
+	run("config", "user.email", "test@example.com")
+	run("config", "user.name", "Test User")
+
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("line1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "tracked.txt")
+	run("commit", "-m", "initial")
+
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("line1\nline2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "untracked.txt"), []byte("hello untracked\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := NewGitCLIAdapter()
+	if _, err := adapter.Stash(dir, "MonoGit Stash"); err != nil {
+		t.Fatalf("Stash failed: %v", err)
+	}
+
+	stashes, err := adapter.GetStashes(dir)
+	if err != nil || len(stashes) != 1 {
+		t.Fatalf("GetStashes = (%+v, %v), want 1 stash", stashes, err)
+	}
+
+	files, err := adapter.GetStashFiles(dir, 0)
+	if err != nil {
+		t.Fatalf("GetStashFiles failed: %v", err)
+	}
+	if !slices.Contains(files, "tracked.txt") || !slices.Contains(files, "untracked.txt") {
+		t.Fatalf("GetStashFiles = %v, want both tracked.txt and untracked.txt", files)
+	}
+
+	trackedDiff, err := adapter.GetStashFileDiff(dir, 0, "tracked.txt")
+	if err != nil || !strings.Contains(trackedDiff, "+line2") {
+		t.Fatalf("GetStashFileDiff(tracked.txt) = (%q, %v), want diff containing +line2", trackedDiff, err)
+	}
+
+	untrackedDiff, err := adapter.GetStashFileDiff(dir, 0, "untracked.txt")
+	if err != nil || !strings.Contains(untrackedDiff, "+hello untracked") {
+		t.Fatalf("GetStashFileDiff(untracked.txt) = (%q, %v), want diff containing +hello untracked", untrackedDiff, err)
+	}
+
+	if _, err := adapter.PopStash(dir, 0); err != nil {
+		t.Fatalf("PopStash failed: %v", err)
+	}
+
+	gotTracked, err := os.ReadFile(filepath.Join(dir, "tracked.txt"))
+	if err != nil || string(gotTracked) != "line1\nline2\n" {
+		t.Fatalf("tracked.txt after pop = (%q, %v), want line1\\nline2\\n", string(gotTracked), err)
+	}
+	gotUntracked, err := os.ReadFile(filepath.Join(dir, "untracked.txt"))
+	if err != nil || string(gotUntracked) != "hello untracked\n" {
+		t.Fatalf("untracked.txt after pop = (%q, %v), want hello untracked\\n", string(gotUntracked), err)
 	}
 }

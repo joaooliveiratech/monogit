@@ -33,7 +33,26 @@ var (
 	gitSemMu                  sync.RWMutex
 	globalGitSemaphore        = make(chan struct{}, 10)
 	globalNetworkGitSemaphore = make(chan struct{}, 4)
+
+	gitEnvOnce sync.Once
+	baseGitEnv []string
 )
+
+func gitEnv() []string {
+	gitEnvOnce.Do(func() {
+		env := os.Environ()
+		baseGitEnv = make([]string, 0, len(env)+5)
+		baseGitEnv = append(baseGitEnv, env...)
+		baseGitEnv = append(baseGitEnv,
+			"GIT_TERMINAL_PROMPT=0",
+			"GCM_INTERACTIVE=never",
+			"GIT_PAGER=cat",
+			"PAGER=cat",
+			"LC_ALL=C",
+		)
+	})
+	return baseGitEnv
+}
 
 // SetConcurrency adjusts the maximum concurrent Git subprocesses and scales
 // the network concurrency limit proportionally within safe bounds.
@@ -498,6 +517,9 @@ func (a *GitCLIAdapter) GetCommitShow(repoPath string, hash string) (string, err
 }
 
 func (a *GitCLIAdapter) ApplyPatch(repoPath string, patch string, cached bool, reverse bool) error {
+	if err := validateRepoPath(repoPath); err != nil {
+		return fmt.Errorf("security: %w", err)
+	}
 	if strings.TrimSpace(patch) == "" {
 		return fmt.Errorf("empty patch")
 	}
@@ -525,7 +547,7 @@ func (a *GitCLIAdapter) ApplyPatch(repoPath string, patch string, cached bool, r
 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = repoPath
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never", "GIT_PAGER=cat", "PAGER=cat", "LC_ALL=C")
+	cmd.Env = gitEnv()
 	cmd.Stdin = strings.NewReader(patch)
 	var stderrBuf bytes.Buffer
 	cmd.Stderr = &limitedWriter{buf: &stderrBuf, max: maxOutputBytes}
@@ -592,10 +614,10 @@ type numstatResult struct {
 
 func (a *GitCLIAdapter) getDiffNumstat(repoPath string) map[string]numstatResult {
 	res := make(map[string]numstatResult)
-	out, err := a.runGit(repoPath, "diff", "HEAD", "--numstat")
+	out, err := a.runGit(repoPath, "-c", "core.quotepath=false", "diff", "HEAD", "--numstat")
 	if err != nil {
-		outCached, _ := a.runGit(repoPath, "diff", "--cached", "--numstat")
-		outUnstaged, _ := a.runGit(repoPath, "diff", "--numstat")
+		outCached, _ := a.runGit(repoPath, "-c", "core.quotepath=false", "diff", "--cached", "--numstat")
+		outUnstaged, _ := a.runGit(repoPath, "-c", "core.quotepath=false", "diff", "--numstat")
 		parseNumstatLines(outCached, res)
 		parseNumstatLines(outUnstaged, res)
 		return res
@@ -1098,14 +1120,23 @@ func (a *GitCLIAdapter) GetStashFiles(repoPath string, index int) ([]string, err
 	if err := validateStashIndex(index); err != nil {
 		return nil, err
 	}
-	out, err := a.runGit(repoPath, "stash", "show", "--name-only", fmt.Sprintf("stash@{%d}", index))
+	ref := fmt.Sprintf("stash@{%d}", index)
+	out, err := a.runGit(repoPath, "-c", "core.quotepath=false", "stash", "show", "--include-untracked", "--name-only", ref)
 	if err != nil {
 		return nil, err
 	}
-	if out == "" {
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
 		return nil, nil
 	}
-	lines := strings.Split(strings.TrimSpace(out), "\n")
+	rawLines := strings.Split(trimmed, "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, l := range rawLines {
+		l = strings.TrimRight(l, "\r")
+		if l != "" {
+			lines = append(lines, l)
+		}
+	}
 	return lines, nil
 }
 
@@ -1113,14 +1144,29 @@ func (a *GitCLIAdapter) GetStashFileDiff(repoPath string, index int, file string
 	if err := validateStashIndex(index); err != nil {
 		return "", err
 	}
-	if err := validatePattern(file); err != nil {
+	if err := validateRelativePath(file); err != nil {
 		return "", fmt.Errorf("security: %w", err)
 	}
-	out, err := a.runGit(repoPath, "stash", "show", "-p", fmt.Sprintf("stash@{%d}", index), "--", file)
+	ref := fmt.Sprintf("stash@{%d}", index)
+	out, err := a.runGit(repoPath, "diff", "--color=never", ref+"^1", ref, "--", file)
+	if err == nil && strings.TrimSpace(out) != "" {
+		return strings.TrimSpace(out), nil
+	}
+
+	// Untracked files saved with `git stash push -u` live in the 3rd parent commit (stash@{N}^3).
+	untrackedOut, untrackedErr := a.runGit(repoPath, "show", fmt.Sprintf("%s^3:%s", ref, file))
+	if untrackedErr == nil {
+		probeLen := min(len(untrackedOut), 8000)
+		if strings.IndexByte(untrackedOut[:probeLen], 0) >= 0 {
+			return fmt.Sprintf("Binary file %s (not shown)", file), nil
+		}
+		return a.synthesizeNewFileDiff(file, untrackedOut), nil
+	}
+
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(out), nil
+	return "No changes detected in " + file, nil
 }
 
 func (a *GitCLIAdapter) hasHeadCommit(repoPath string) bool {
@@ -1312,7 +1358,7 @@ func (a *GitCLIAdapter) runGitWithTimeout(dir string, timeout time.Duration, arg
 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never", "GIT_PAGER=cat", "PAGER=cat", "LC_ALL=C")
+	cmd.Env = gitEnv()
 
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd.Stdout = &limitedWriter{buf: &stdoutBuf, max: maxOutputBytes}
@@ -1378,20 +1424,26 @@ var conflictStatusFlags = map[string]string{
 }
 
 func (a *GitCLIAdapter) ListConflictingFiles(repoPath string) ([]domain.ConflictFile, error) {
-	out, err := a.runGit(repoPath, "status", "--porcelain")
+	out, err := a.runGit(repoPath, "status", "--porcelain", "-z")
 	if err != nil {
 		return nil, fmt.Errorf("list conflicts: %w", err)
 	}
 
 	var results []domain.ConflictFile
 	seen := make(map[string]bool)
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
+	parts := strings.Split(out, "\x00")
+	for i := 0; i < len(parts); i++ {
+		line := parts[i]
 		if len(line) < 4 {
 			continue
 		}
 		status := line[:2]
-		name := strings.TrimSpace(line[3:])
+		name := line[3:]
+		if status[0] == 'R' || status[0] == 'C' {
+			if i+1 < len(parts) {
+				i++
+			}
+		}
 
 		label, ok := conflictStatusFlags[status]
 		if !ok {
@@ -1759,16 +1811,27 @@ func (a *GitCLIAdapter) ExecuteInteractiveRebase(repoPath string, items []domain
 	ctx, cancel := context.WithTimeout(a.ctx, gitTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "git", "rebase", "-i", base)
-	cmd.Dir = repoPath
-	cmd.Env = append(os.Environ(),
+	gitSemMu.RLock()
+	sem := globalGitSemaphore
+	gitSemMu.RUnlock()
+
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+
+	env := make([]string, 0, len(gitEnv())+2)
+	env = append(env, gitEnv()...)
+	env = append(env,
 		"GIT_SEQUENCE_EDITOR="+sequenceEditorCommand(tmpPath),
 		"GIT_EDITOR=true",
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_PAGER=cat",
-		"PAGER=cat",
-		"LC_ALL=C",
 	)
+
+	cmd := exec.CommandContext(ctx, "git", "rebase", "-i", base)
+	cmd.Dir = repoPath
+	cmd.Env = env
 
 	var buf bytes.Buffer
 	limitedBuf := &limitedWriter{buf: &buf, max: maxOutputBytes}

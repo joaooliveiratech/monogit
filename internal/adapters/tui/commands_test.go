@@ -158,16 +158,16 @@ func TestStashCmd(t *testing.T) {
 	}
 }
 
-func TestStashPopCmd(t *testing.T) {
+func TestStashPopIndexCmd(t *testing.T) {
 	m := mkModel()
-	cmd := m.stashPopCmd(0, "/test/path")
+	cmd := m.stashPopIndexCmd(0, "/test/path", 0)
 	if cmd == nil {
 		t.Fatal("expected non-nil stash pop command")
 	}
 
 	msg := cmd()
-	if _, ok := msg.(stashPopDoneMsg); !ok {
-		t.Errorf("expected stashPopDoneMsg, got %T", msg)
+	if _, ok := msg.(stashPopIndexDoneMsg); !ok {
+		t.Errorf("expected stashPopIndexDoneMsg, got %T", msg)
 	}
 }
 

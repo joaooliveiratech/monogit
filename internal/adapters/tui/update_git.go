@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -112,6 +113,7 @@ func (m *Model) handleRepoStatus(msg repoStatusMsg) (tea.Model, tea.Cmd) {
 			r.UntrackedCount = msg.untracked
 			r.IsDetached = msg.detached
 			r.HasUpstream = msg.hasUpstream
+			r.HasConflicts = msg.hasConflicts
 		}
 
 		if msg.err != nil {
@@ -154,25 +156,16 @@ func (m *Model) handleRepoDetail(msg repoDetailMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if !msg.needsLog && m.viewGraph != msg.graph {
+	if m.viewGraph != msg.graph {
 		return m, nil
-	}
-
-	log := msg.log
-	logGraph := msg.graph
-	if msg.needsLog {
-		if entry, ok := m.detailCache[msg.path]; ok {
-			log = entry.log
-			logGraph = entry.logGraph
-		}
 	}
 
 	m.detailCache[msg.path] = repoDetailCacheEntry{
 		modifiedCount:  msg.modified,
 		untrackedCount: msg.untracked,
 		lastCommit:     msg.lastCommit,
-		log:            log,
-		logGraph:       logGraph,
+		log:            msg.log,
+		logGraph:       msg.graph,
 		updatedAt:      time.Now(),
 	}
 
@@ -191,21 +184,14 @@ func (m *Model) handleRepoDetail(msg repoDetailMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if msg.needsLog {
-		m.detailLoading = true
-	} else {
-		m.detailLoading = false
-	}
-
+	m.detailLoading = false
 	m.cachedModifiedCount = msg.modified
 	m.cachedUntrackedCount = msg.untracked
 	m.cachedLastCommit = msg.lastCommit
-	if !msg.needsLog {
-		m.cachedLog = msg.log
-		m.cachedDetailFor = msg.path
-		m.cachedLogFor = msg.path
-		m.cachedLogGraph = msg.graph
-	}
+	m.cachedLog = msg.log
+	m.cachedDetailFor = msg.path
+	m.cachedLogFor = msg.path
+	m.cachedLogGraph = msg.graph
 	r.Branch = msg.branch
 	r.Ahead = msg.ahead
 	r.Behind = msg.behind
@@ -526,8 +512,15 @@ func (m *Model) handleGitStashes(msg gitStashesMsg) (tea.Model, tea.Cmd) {
 	m.stashes = msg.stashes
 	m.setDetailView(DetailStashes)
 	m.activePanel = LogPanel
-	m.statusMsg = ""
+	if m.statusMsg == "Fetching stashes..." {
+		m.statusMsg = ""
+	}
 	m.stashFiles = nil
+	if len(m.stashes) == 0 {
+		m.stashFilesFocus = false
+		m.stashFileCursor = 0
+		m.stashFileScroll = 0
+	}
 
 	if m.stashCursor >= len(m.stashes) {
 		m.stashCursor = 0
@@ -670,8 +663,9 @@ func (m *Model) handleGitOperationDone(msg any) (tea.Model, tea.Cmd) {
 		}
 		refreshAll = true
 	case stashDoneMsg:
-		if msg.index >= 0 && msg.index < len(m.repos) {
-			r := &m.repos[msg.index]
+		idx := m.resolveRepoIndex(msg.index, msg.repoPath)
+		if idx >= 0 && idx < len(m.repos) {
+			r := &m.repos[idx]
 			r.Stashing = false
 			m.appendCommandLog(CommandLogEntry{
 				Time:     time.Now(),
@@ -680,38 +674,26 @@ func (m *Model) handleGitOperationDone(msg any) (tea.Model, tea.Cmd) {
 				Output:   msg.output,
 				Error:    msg.err,
 			})
-		}
-		if msg.err != nil {
+			if msg.err != nil {
+				m.statusMsg = "✗ Stash failed: " + firstErrorHint(msg.err) + " (see log 'o')"
+			} else if strings.Contains(msg.output, "No local changes to save") {
+				m.statusMsg = "No local changes to stash"
+			} else {
+				m.statusMsg = "✓ Stashed"
+				m.invalidateRepoDetail(r.Path)
+				cmds := []tea.Cmd{m.refreshStatusCmd(idx, r.Path), m.refreshCachedRepoDetailCmd(idx, r.Path)}
+				if m.showStashes() && !m.isRepoStale(r.Path) {
+					cmds = append(cmds, m.fetchStashesCmd(r.Path))
+				}
+				cmd = tea.Batch(cmds...)
+			}
+		} else if msg.err != nil {
 			m.statusMsg = "✗ Stash failed (see log 'o')"
-		} else if msg.index >= 0 && msg.index < len(m.repos) {
-			r := &m.repos[msg.index]
-			m.statusMsg = "✓ Stashed"
-			m.invalidateRepoDetail(r.Path)
-			cmd = tea.Batch(m.refreshStatusCmd(msg.index, r.Path), m.refreshCachedRepoDetailCmd(msg.index, r.Path))
-		}
-	case stashPopDoneMsg:
-		if msg.index >= 0 && msg.index < len(m.repos) {
-			r := &m.repos[msg.index]
-			r.Stashing = false
-			m.appendCommandLog(CommandLogEntry{
-				Time:     time.Now(),
-				RepoName: r.Name,
-				Command:  "stash pop",
-				Output:   msg.output,
-				Error:    msg.err,
-			})
-		}
-		if msg.err != nil {
-			m.statusMsg = "✗ Stash pop failed (see log 'o')"
-		} else if msg.index >= 0 && msg.index < len(m.repos) {
-			r := &m.repos[msg.index]
-			m.statusMsg = "✓ Stash popped"
-			m.invalidateRepoDetail(r.Path)
-			cmd = tea.Batch(m.refreshStatusCmd(msg.index, r.Path), m.refreshCachedRepoDetailCmd(msg.index, r.Path))
 		}
 	case stashApplyDoneMsg:
-		if msg.index >= 0 && msg.index < len(m.repos) {
-			r := &m.repos[msg.index]
+		idx := m.resolveRepoIndex(msg.index, msg.repoPath)
+		if idx >= 0 && idx < len(m.repos) {
+			r := &m.repos[idx]
 			r.Stashing = false
 			m.appendCommandLog(CommandLogEntry{
 				Time:     time.Now(),
@@ -720,21 +702,26 @@ func (m *Model) handleGitOperationDone(msg any) (tea.Model, tea.Cmd) {
 				Output:   msg.output,
 				Error:    msg.err,
 			})
+			m.invalidateRepoDetail(r.Path)
 			if msg.err != nil {
-				m.statusMsg = "✗ Stash apply failed (see log 'o')"
+				m.statusMsg = "✗ Stash apply failed: " + firstErrorHint(msg.err) + " (see log 'o')"
+				cmd = tea.Batch(
+					m.refreshStatusCmd(idx, r.Path),
+					m.refreshCachedRepoDetailCmd(idx, r.Path),
+				)
 			} else {
 				m.statusMsg = "✓ Stash applied successfully"
-				m.invalidateRepoDetail(r.Path)
 				cmd = tea.Batch(
-					m.refreshStatusCmd(msg.index, r.Path),
-					m.refreshCachedRepoDetailCmd(msg.index, r.Path),
+					m.refreshStatusCmd(idx, r.Path),
+					m.refreshCachedRepoDetailCmd(idx, r.Path),
 					m.fetchStashesCmd(r.Path),
 				)
 			}
 		}
 	case stashDropDoneMsg:
-		if msg.index >= 0 && msg.index < len(m.repos) {
-			r := &m.repos[msg.index]
+		idx := m.resolveRepoIndex(msg.index, msg.repoPath)
+		if idx >= 0 && idx < len(m.repos) {
+			r := &m.repos[idx]
 			r.Stashing = false
 			m.appendCommandLog(CommandLogEntry{
 				Time:     time.Now(),
@@ -744,20 +731,21 @@ func (m *Model) handleGitOperationDone(msg any) (tea.Model, tea.Cmd) {
 				Error:    msg.err,
 			})
 			if msg.err != nil {
-				m.statusMsg = "Stash drop failed (see log 'o')"
+				m.statusMsg = "✗ Stash drop failed: " + firstErrorHint(msg.err) + " (see log 'o')"
 			} else {
-				m.statusMsg = "Stash dropped successfully"
+				m.statusMsg = "✓ Stash dropped successfully"
 				m.invalidateRepoDetail(r.Path)
 				cmd = tea.Batch(
-					m.refreshStatusCmd(msg.index, r.Path),
-					m.refreshCachedRepoDetailCmd(msg.index, r.Path),
+					m.refreshStatusCmd(idx, r.Path),
+					m.refreshCachedRepoDetailCmd(idx, r.Path),
 					m.fetchStashesCmd(r.Path),
 				)
 			}
 		}
 	case stashPopIndexDoneMsg:
-		if msg.index >= 0 && msg.index < len(m.repos) {
-			r := &m.repos[msg.index]
+		idx := m.resolveRepoIndex(msg.index, msg.repoPath)
+		if idx >= 0 && idx < len(m.repos) {
+			r := &m.repos[idx]
 			r.Stashing = false
 			m.appendCommandLog(CommandLogEntry{
 				Time:     time.Now(),
@@ -766,14 +754,19 @@ func (m *Model) handleGitOperationDone(msg any) (tea.Model, tea.Cmd) {
 				Output:   msg.output,
 				Error:    msg.err,
 			})
+			m.invalidateRepoDetail(r.Path)
 			if msg.err != nil {
-				m.statusMsg = "Stash pop failed (see log 'o')"
-			} else {
-				m.statusMsg = "Stash popped successfully"
-				m.invalidateRepoDetail(r.Path)
+				m.statusMsg = "✗ Stash pop failed: " + firstErrorHint(msg.err) + " (see log 'o')"
 				cmd = tea.Batch(
-					m.refreshStatusCmd(msg.index, r.Path),
-					m.refreshCachedRepoDetailCmd(msg.index, r.Path),
+					m.refreshStatusCmd(idx, r.Path),
+					m.refreshCachedRepoDetailCmd(idx, r.Path),
+					m.fetchStashesCmd(r.Path),
+				)
+			} else {
+				m.statusMsg = "✓ Stash popped successfully"
+				cmd = tea.Batch(
+					m.refreshStatusCmd(idx, r.Path),
+					m.refreshCachedRepoDetailCmd(idx, r.Path),
 					m.fetchStashesCmd(r.Path),
 				)
 			}
@@ -957,6 +950,8 @@ func (m *Model) handleGitOperationDone(msg any) (tea.Model, tea.Cmd) {
 				m.statusMsg = "Tag deploy failed (see log 'o')"
 			} else {
 				m.statusMsg = "Tag deployed successfully"
+				r.HasUnpushedTag = false
+				delete(m.unpushedTagCache, r.Path)
 			}
 		}
 	case mergetoolDoneMsg:
@@ -1009,6 +1004,7 @@ func (m *Model) handleGitOperationDone(msg any) (tea.Model, tea.Cmd) {
 		for i := range m.repos {
 			m.repos[i].Stashing = false
 		}
+		var failedCount int
 		for _, res := range msg.results {
 			m.appendCommandLog(CommandLogEntry{
 				Time:     time.Now(),
@@ -1017,8 +1013,15 @@ func (m *Model) handleGitOperationDone(msg any) (tea.Model, tea.Cmd) {
 				Output:   res.Output,
 				Error:    res.Err,
 			})
+			if res.Err != nil {
+				failedCount++
+			}
 		}
-		m.statusMsg = "Stash all done"
+		if failedCount > 0 {
+			m.statusMsg = fmt.Sprintf("✗ Stash all finished with %d errors (see log 'o')", failedCount)
+		} else {
+			m.statusMsg = "✓ Stash all done"
+		}
 		refreshAll = true
 	}
 
@@ -1099,4 +1102,32 @@ func (m *Model) handleRebaseDoneMsg(msg rebaseDoneMsg) (tea.Model, tea.Cmd) {
 		)
 	}
 	return m, nil
+}
+
+func (m *Model) resolveRepoIndex(index int, repoPath string) int {
+	if repoPath != "" {
+		if found := m.findRepoIndexByPath(repoPath); found >= 0 {
+			return found
+		}
+	}
+	return index
+}
+
+func firstErrorHint(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := redactSensitiveText(err.Error())
+	// Strip the "exit status N: " prefix that runGit prepends.
+	if idx := strings.Index(msg, ": "); idx >= 0 && strings.HasPrefix(msg, "exit status ") {
+		msg = msg[idx+2:]
+	}
+	if nl := strings.IndexAny(msg, "\r\n"); nl >= 0 {
+		msg = msg[:nl]
+	}
+	msg = strings.TrimSpace(msg)
+	if len(msg) > 72 {
+		msg = msg[:69] + "..."
+	}
+	return msg
 }

@@ -4,7 +4,12 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 )
+
+func stripANSI(s string) string {
+	return ansi.Strip(s)
+}
 
 // keyPress builds the v2 key message for a keystroke written the way the
 // keymaps spell it, such as "q", "ctrl+c" or "enter".

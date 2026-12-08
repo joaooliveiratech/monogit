@@ -185,6 +185,7 @@ func (m *Model) executeConfirmedAction(action string) (tea.Model, tea.Cmd) {
 	case "pop_stash":
 		if len(m.stashes) > 0 && m.stashCursor < len(m.stashes) {
 			stashIdx := m.stashes[m.stashCursor].Index
+			m.stashFilesFocus = false
 			m.statusMsg = "Popping stash..."
 			r.Stashing = true
 			return m, m.stashPopIndexCmd(m.cursor, r.Path, stashIdx)
@@ -192,6 +193,7 @@ func (m *Model) executeConfirmedAction(action string) (tea.Model, tea.Cmd) {
 	case "apply_stash":
 		if len(m.stashes) > 0 && m.stashCursor < len(m.stashes) {
 			stashIdx := m.stashes[m.stashCursor].Index
+			m.stashFilesFocus = false
 			m.statusMsg = "Applying stash..."
 			r.Stashing = true
 			return m, m.stashApplyCmd(m.cursor, r.Path, stashIdx)
@@ -203,6 +205,7 @@ func (m *Model) executeConfirmedAction(action string) (tea.Model, tea.Cmd) {
 	case "drop_stash":
 		if len(m.stashes) > 0 && m.stashCursor < len(m.stashes) {
 			stashIdx := m.stashes[m.stashCursor].Index
+			m.stashFilesFocus = false
 			m.statusMsg = "Dropping stash..."
 			r.Stashing = true
 			return m, m.stashDropCmd(m.cursor, r.Path, stashIdx)
@@ -569,7 +572,7 @@ func (m *Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	if m.showStashes() && !m.stashFilesFocus {
+	if m.showStashes() {
 		switch {
 		case matchesSeq(seq, keys.StashPop...):
 			r := m.selectedRepo()

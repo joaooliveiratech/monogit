@@ -19,8 +19,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		nextModel, cmd = m.handleResize(msg)
 	case spinnerTickMsg:
-		m.spinnerFrame++
-		nextModel, cmd = m, spinnerTickCmdFor(m.isBusy())
+		if m.isBusy() {
+			m.spinnerFrame++
+			m.spinnerActive = true
+			nextModel, cmd = m, spinnerTickCmd()
+		} else {
+			m.spinnerActive = false
+			nextModel, cmd = m, nil
+		}
 	case splashTickMsg:
 		if m.showSplash {
 			m.splashFrame++
@@ -67,7 +73,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		nextModel, cmd = m.handleConflictFiles(msg)
 	case compactDiffMsg:
 		nextModel, cmd = m.handleCompactDiff(msg)
-	case pushDoneMsg, pushAllDoneMsg, stashDoneMsg, stashPopDoneMsg, deleteBranchDoneMsg, deleteRemoteBranchDoneMsg, checkoutBranchDoneMsg, mergeDoneMsg, openBrowserMsg, openEditorMsg, openWorktreeTerminalMsg, editorsDetectedMsg, tagDoneMsg, stashApplyDoneMsg, stashDropDoneMsg, stashPopIndexDoneMsg, mergetoolDoneMsg, checkoutAllDoneMsg, stashAllDoneMsg, cherryPickDoneMsg, revertDoneMsg:
+	case pushDoneMsg, pushAllDoneMsg, stashDoneMsg, deleteBranchDoneMsg, deleteRemoteBranchDoneMsg, checkoutBranchDoneMsg, mergeDoneMsg, openBrowserMsg, openEditorMsg, openWorktreeTerminalMsg, editorsDetectedMsg, tagDoneMsg, stashApplyDoneMsg, stashDropDoneMsg, stashPopIndexDoneMsg, mergetoolDoneMsg, checkoutAllDoneMsg, stashAllDoneMsg, cherryPickDoneMsg, revertDoneMsg:
 		nextModel, cmd = m.handleGitOperationDone(msg)
 	case refreshMsg:
 		nextModel, cmd = m.handleRefreshMsg()
@@ -213,6 +219,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if updatedModel.statusMsg != "" && updatedModel.statusMsg != oldStatusMsg && !updatedModel.isStatusPersistent() {
 			updatedModel.statusMsgID++
 			cmd = tea.Batch(cmd, clearStatusCmd(updatedModel.statusMsgID))
+		}
+		if updatedModel.isBusy() && !updatedModel.spinnerActive {
+			updatedModel.spinnerActive = true
+			cmd = tea.Batch(cmd, spinnerTickCmd())
 		}
 	}
 
